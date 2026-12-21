@@ -127,7 +127,6 @@ GREEN = (130, 210, 90)       # RGB 90, 210, 130  the "MIDI LIVE" indicator
 ORANGE = (46, 122, 238)      # RGB 238, 122, 46  sleek burnt orange: the right hand, titles, highlights
 TEXT = (250, 245, 240)       # near-white main text
 TEXT_DIM = (205, 180, 155)   # RGB 155, 180, 205 secondary text (blue-grey)
-CREAM = (205, 235, 255)      # RGB 255, 235, 205 the dashed pinch line
 
 HAND_COLORS = {"Left": BLUE, "Right": ORANGE}
 
@@ -609,7 +608,7 @@ def draw_sketch_hand(frame, pts, color, fist_closed):
         cv2.circle(frame, (int(x), int(y)), r, soft, 1, cv2.LINE_AA)
 
     # Pinch: a dashed line across the thumb-index gap
-    dashed_line(frame, pts[4], pts[8], CREAM)
+    dashed_line(frame, pts[4], pts[8], color)
 
     # Knuckle ring: drawn twice slightly apart like a quick doodle, filled for a fist
     cx, cy = int(pts[9][0]), int(pts[9][1])
