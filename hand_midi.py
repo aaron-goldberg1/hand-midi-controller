@@ -35,8 +35,12 @@ Keys (press them with the Hand MIDI window focused):
   space  freeze / unfreeze all MIDI output
   q      quit
 """
+import csv
 import math
+import statistics
 import time
+from datetime import datetime
+from pathlib import Path
 
 import cv2
 import mediapipe as mp
@@ -278,6 +282,174 @@ def draw_hud(frame, hands, solo, frozen, solo_left=0):
                 FONT, 0.42, GREY, 1, cv2.LINE_AA)
 
 
+# --- Latency panel ----------------------------------------------------------------
+# Each stage of the frame loop, timed with time.perf_counter() (see main()).
+# Key -> what the panel calls it.
+STAGES = [
+    ("camera",  "Wait for camera frame"),
+    ("detect",  "Hand detection (MediaPipe)"),
+    ("gesture", "Gesture maths + skeleton"),
+    ("midi",    "Send MIDI"),
+    ("draw",    "Draw + show window"),
+]
+LATENCY_SMOOTHING = 0.9  # average over recent frames so the numbers are readable
+LAT_PANEL_W = 430
+
+
+def update_latency(lat, t0, t1, t2, t3, t4, t5):
+    """Fold this frame's stage times (ms) into the running averages in lat.
+
+    Returns this frame's raw stage times (ms), for the CSV log.
+    """
+    now = {
+        "camera":     (t1 - t0) * 1000,
+        "detect":     (t2 - t1) * 1000,
+        "gesture":    (t3 - t2) * 1000,
+        "midi":       (t4 - t3) * 1000,
+        "draw":       (t5 - t4) * 1000,
+        "processing": (t4 - t1) * 1000,  # frame received -> MIDI sent
+        "loop":       (t5 - t0) * 1000,  # whole frame, start to end
+    }
+    for k, v in now.items():
+        lat[k] = v if k not in lat else LATENCY_SMOOTHING * lat[k] + (1 - LATENCY_SMOOTHING) * v
+    return now
+
+
+# --- Latency log -------------------------------------------------------------------
+# Every run saves each frame's stage times to latency_logs/runs/run_<date>_<time>.csv,
+# then adds one row of statistics to latency_logs/summary.csv and rewrites
+# latency_logs/summary.md, a table of every run (open it with Markdown preview).
+LOG_DIR = Path("latency_logs")
+WARMUP_FRAMES = 30  # skip the first ~1 s (model and camera settling) in the statistics
+TIME_KEYS = ["camera", "detect", "gesture", "midi", "draw", "processing", "loop"]
+SUMMARY_COLUMNS = [
+    "run", "duration_s", "frames", "fps",
+    "processing_median_ms", "processing_p95_ms", "processing_max_ms",
+    "processing_0_hands_ms", "processing_1_hand_ms", "processing_2_hands_ms",
+    "camera_median_ms", "detect_median_ms", "gesture_median_ms",
+    "midi_median_ms", "draw_median_ms", "loop_median_ms",
+]
+
+
+def percentile(values, pct):
+    """Value below which pct% of the values fall (nearest-rank method)."""
+    s = sorted(values)
+    return s[min(len(s) - 1, max(0, math.ceil(pct / 100 * len(s)) - 1))]
+
+
+def save_latency_log(rows, run_name):
+    """Write this run's per-frame CSV, then add its statistics to the summary table."""
+    if not rows:
+        return
+    runs_dir = LOG_DIR / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Raw per-frame times for this run
+    with open(runs_dir / f"run_{run_name}.csv", "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=["frame", "time_s", "hands"] + TIME_KEYS)
+        writer.writeheader()
+        for r in rows:
+            writer.writerow({k: (round(v, 3) if isinstance(v, float) else v) for k, v in r.items()})
+
+    # 2. Statistics (after warm-up; fall back to all frames for very short runs)
+    used = rows[WARMUP_FRAMES:] or rows
+
+    def med(key, subset=used):
+        vals = [r[key] for r in subset]
+        return round(statistics.median(vals), 2) if vals else ""
+
+    def med_hands(n):
+        return med("processing", [r for r in used if r["hands"] == n])
+
+    loop_med = statistics.median(r["loop"] for r in used)
+    processing = [r["processing"] for r in used]
+    summary = {
+        "run": run_name,
+        "duration_s": round(rows[-1]["time_s"], 1),
+        "frames": len(rows),
+        "fps": round(1000 / loop_med, 1) if loop_med > 0 else "",
+        "processing_median_ms": med("processing"),
+        "processing_p95_ms": round(percentile(processing, 95), 2),
+        "processing_max_ms": round(max(processing), 2),
+        "processing_0_hands_ms": med_hands(0),
+        "processing_1_hand_ms": med_hands(1),
+        "processing_2_hands_ms": med_hands(2),
+        **{f"{k}_median_ms": med(k) for k in ["camera", "detect", "gesture", "midi", "draw", "loop"]},
+    }
+
+    # 3. Add it to summary.csv (one row per run)
+    summary_csv = LOG_DIR / "summary.csv"
+    new_file = not summary_csv.exists()
+    with open(summary_csv, "a", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=SUMMARY_COLUMNS)
+        if new_file:
+            writer.writeheader()
+        writer.writerow(summary)
+
+    # 4. Rewrite summary.md as a readable table of every run so far
+    with open(summary_csv, newline="") as f:
+        all_runs = list(csv.DictReader(f))
+    headings = ["Run", "Length (s)", "FPS", "Frame→MIDI median", "p95", "max",
+                "0 hands", "1 hand", "2 hands", "Camera wait", "Detection", "Gesture",
+                "MIDI", "Draw"]
+    keys = ["run", "duration_s", "fps", "processing_median_ms", "processing_p95_ms",
+            "processing_max_ms", "processing_0_hands_ms", "processing_1_hand_ms",
+            "processing_2_hands_ms", "camera_median_ms", "detect_median_ms",
+            "gesture_median_ms", "midi_median_ms", "draw_median_ms"]
+    lines = [
+        "# Latency log",
+        "",
+        "One row per run. Times are in milliseconds (medians unless marked p95/max), "
+        f"skipping the first {WARMUP_FRAMES} frames of each run.",
+        "\"Frame→MIDI\" is the time from a camera frame arriving to its MIDI being sent "
+        "(your code only; the camera's own delay is not included). "
+        "\"0/1/2 hands\" is the Frame→MIDI median with that many hands visible.",
+        "",
+        "| " + " | ".join(headings) + " |",
+        "|" + "---|" * len(headings),
+    ]
+    for r in all_runs:
+        lines.append("| " + " | ".join(str(r.get(k, "")) or "–" for k in keys) + " |")
+    (LOG_DIR / "summary.md").write_text("\n".join(lines) + "\n")
+
+    print(f"Latency log saved: {runs_dir / f'run_{run_name}.csv'} "
+          f"(frame→MIDI median {summary['processing_median_ms']} ms, {summary['fps']} fps)")
+
+
+def draw_latency(frame, lat):
+    """Bottom-right panel: average time per stage, frame-to-MIDI time and frame rate."""
+    if not lat:
+        return
+    h, w = frame.shape[:2]
+    panel_h = 24 + ROW_H * (len(STAGES) + 4) + 4
+    x0 = max(0, w - LAT_PANEL_W - 10)
+    y0 = max(0, h - panel_h - 10)
+
+    roi = frame[y0:y0 + panel_h, x0:x0 + LAT_PANEL_W]
+    roi[:] = (roi * 0.3).astype(roi.dtype)
+
+    tx = x0 + 12
+    vx = x0 + LAT_PANEL_W - 85  # x where the numbers start
+    y = y0 + 24
+    cv2.putText(frame, "LATENCY (avg of recent frames)", (tx, y), FONT, 0.5, WHITE, 1, cv2.LINE_AA)
+    y += ROW_H
+
+    for key, label in STAGES:
+        cv2.putText(frame, label, (tx + 8, y), FONT, 0.45, GREY, 1, cv2.LINE_AA)
+        cv2.putText(frame, f"{lat[key]:5.1f} ms", (vx, y), FONT, 0.45, WHITE, 1, cv2.LINE_AA)
+        y += ROW_H
+
+    y += 4
+    cv2.putText(frame, "Frame in -> MIDI out (your code)", (tx, y), FONT, 0.5, YELLOW, 1, cv2.LINE_AA)
+    cv2.putText(frame, f"{lat['processing']:5.1f} ms", (vx, y), FONT, 0.5, YELLOW, 1, cv2.LINE_AA)
+    y += ROW_H
+    fps = 1000 / lat["loop"] if lat["loop"] > 0 else 0
+    cv2.putText(frame, "Frame rate", (tx, y), FONT, 0.5, WHITE, 1, cv2.LINE_AA)
+    cv2.putText(frame, f"{fps:5.1f} fps", (vx, y), FONT, 0.5, WHITE, 1, cv2.LINE_AA)
+    y += ROW_H
+    cv2.putText(frame, "Camera's own delay is not included", (tx, y), FONT, 0.4, GREY, 1, cv2.LINE_AA)
+
+
 def main():
     # Connect to MIDI first, so a missing IAC Driver stops us before the camera turns on
     port = open_midi_port()
@@ -304,9 +476,15 @@ def main():
     frozen = False      # True = send no MIDI at all
     start = time.time()
     last_ts = -1        # last timestamp given to MediaPipe (ms)
+    lat = {}            # running average time per stage (ms), for the latency panel
+    log_rows = []       # every frame's stage times, saved to CSV when the program closes
+    run_name = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    run_start = time.perf_counter()
 
     try:
         while True:
+            t0 = time.perf_counter()  # start of this frame
+
             # 1. Grab a frame and mirror it so the window behaves like a mirror
             ok, frame = cap.read()
             if not ok:
@@ -315,6 +493,8 @@ def main():
             frame = cv2.flip(frame, 1)
             h, w = frame.shape[:2]
 
+            t1 = time.perf_counter()  # frame received
+
             # 2. Find the hands. MediaPipe wants RGB (OpenCV gives BGR) and a
             #    timestamp in ms that always goes up, even for two frames in the same ms
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -322,6 +502,7 @@ def main():
             ts = max(int((time.time() - start) * 1000), last_ts + 1)
             last_ts = ts
             result = landmarker.detect_for_video(mp_image, ts)
+            t2 = time.perf_counter()  # hands found
 
             # 3. Measure each hand and draw its skeleton, pinch line and knuckle dot
             #    (the dot gets bigger while the hand reads as a fist)
@@ -349,6 +530,8 @@ def main():
             if solo and time.time() >= solo_until:
                 solo = None
 
+            t3 = time.perf_counter()  # gestures measured
+
             # 5. Send MIDI: while soloed, send only the soloed gesture, and only
             #    send values that changed
             if not frozen:
@@ -362,12 +545,21 @@ def main():
                                                    control=cc, value=value))
                             last_sent[cc] = value
 
-            # 6. Draw the panel and show the window
+            t4 = time.perf_counter()  # MIDI sent
+
+            # 6. Draw the panels and show the window. The latency panel shows
+            #    averages up to the previous frame, since this one isn't finished yet.
             draw_hud(frame, hands, solo, frozen, max(0.0, solo_until - time.time()))
+            draw_latency(frame, lat)
             cv2.imshow("Hand MIDI", frame)
 
             # 7. Keyboard. waitKey also gives OpenCV time to redraw the window.
             key = cv2.waitKey(1) & 0xFF
+            t5 = time.perf_counter()  # end of this frame
+            times = update_latency(lat, t0, t1, t2, t3, t4, t5)
+            log_rows.append({"frame": len(log_rows), "time_s": t5 - run_start,
+                             "hands": len(seen), **times})
+
             if key == ord("q"):
                 break
             elif key == ord(" "):
@@ -390,6 +582,11 @@ def main():
         cv2.destroyAllWindows()
         landmarker.close()
         port.close()
+        # Save this run's latency log and update the summary table
+        try:
+            save_latency_log(log_rows, run_name)
+        except OSError as e:
+            print(f"Couldn't save the latency log: {e}")
 
 
 # Run main() only when this file is started directly, not when it's imported

@@ -12,3 +12,6 @@ venv/
 
 # Not part of this project
 air_draw.py
+
+# Raw per-run latency logs (summary.csv / summary.md are kept)
+latency_logs/runs/

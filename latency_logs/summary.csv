@@ -1,0 +1,2 @@
+run,duration_s,frames,fps,processing_median_ms,processing_p95_ms,processing_max_ms,processing_0_hands_ms,processing_1_hand_ms,processing_2_hands_ms,camera_median_ms,detect_median_ms,gesture_median_ms,midi_median_ms,draw_median_ms,loop_median_ms
+2026-12-20_20-35-04,98.2,1439,14.7,26.17,28.13,42.69,17.02,29.21,26.74,22.85,25.99,0.13,0.01,21.26,67.84
