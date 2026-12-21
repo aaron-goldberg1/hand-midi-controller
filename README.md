@@ -8,6 +8,7 @@ Control Ableton Live effects with hand gestures through a webcam. Uses MediaPipe
 |---|---|---|---|
 | Pinch (thumb ↔ index) | CC 22 | CC 25 | 0 = pinched, 127 = open |
 | Fist | CC 26 | CC 27 | 0 = closed, 127 = open |
+| Twist (turn the hand like a dial) | CC 28 | CC 29 | 0 = upright (thumb out), 127 = thumb down |
 
 ## Setup (macOS)
 
@@ -28,8 +29,8 @@ To map a gesture: press Cmd+M in Ableton, click a knob, press the gesture's lear
 
 | Key | Action |
 |---|---|
-| `3` / `4` | Solo left pinch / left fist for mapping |
-| `7` / `8` | Solo right pinch / right fist for mapping |
+| `3` / `4` / `5` | Solo left pinch / left fist / left twist for mapping |
+| `7` / `8` / `9` | Solo right pinch / right fist / right twist for mapping |
 | `0` | Un-solo |
 | `c` | Calibrate the fist: get your hands in view, hold them open, then make a fist (3 s each) |
 | `space` | Freeze MIDI output |

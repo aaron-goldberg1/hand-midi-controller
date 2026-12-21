@@ -7,6 +7,7 @@ into MIDI CC messages on channel 1, sent through the macOS IAC Driver:
                                     Left hand   Right hand
   Pinch (thumb tip <-> index tip)    CC 22       CC 25     0 = pinched, 127 = wide open
   Fist  (fingers curled)             CC 26       CC 27     0 while closed, 127 while open
+  Twist (turn hand like a dial)      CC 28       CC 29     0 = upright (thumb out), 127 = thumb down
 
 The fist is judged against your own hand: press c to calibrate (get your hands
 in view, hold them open, then make a fist, 3 seconds each). It's saved to calibration.json.
@@ -33,8 +34,8 @@ Mapping a gesture to an Ableton knob:
      after 10 seconds). While soloed, every other gesture is silent.
 
 Keys (press them with the Hand MIDI window focused):
-  3, 4   solo left pinch / left fist
-  7, 8   solo right pinch / right fist
+  3, 4, 5   solo left pinch / left fist / left twist
+  7, 8, 9   solo right pinch / right fist / right twist
   0      un-solo now, so every gesture sends again
   c      calibrate the fist (MIDI is paused while calibrating)
   space  freeze / unfreeze all MIDI output
@@ -75,13 +76,13 @@ FINGER_TIPS = [8, 12, 16, 20]  # index, middle, ring, pinky (thumb not used)
 # --- Gestures -> MIDI ------------------------------------------------------------
 # CC number for each gesture of each hand
 CCS = {
-    "Left":  {"pinch": 22, "fist": 26},
-    "Right": {"pinch": 25, "fist": 27},
+    "Left":  {"pinch": 22, "fist": 26, "twist": 28},
+    "Right": {"pinch": 25, "fist": 27, "twist": 29},
 }
 # Learn keys: pressing one solos that gesture for MIDI mapping (see top of file)
 LEARN_KEYS = {
-    ord("3"): ("Left", "pinch"), ord("4"): ("Left", "fist"),
-    ord("7"): ("Right", "pinch"), ord("8"): ("Right", "fist"),
+    ord("3"): ("Left", "pinch"), ord("4"): ("Left", "fist"), ord("5"): ("Left", "twist"),
+    ord("7"): ("Right", "pinch"), ord("8"): ("Right", "fist"), ord("9"): ("Right", "twist"),
 }
 
 # --- Tuning ----------------------------------------------------------------------
@@ -89,6 +90,10 @@ PINCH_MIN_CUTOFF = 1.0   # One-Euro smoothing when the hand is still: lower = st
 PINCH_BETA = 1.0         # how much fast movement cuts the smoothing: higher = less lag on quick pinches
 PINCH_MIN = 0.15     # thumb-index gap / hand size that counts as fully pinched (0)
 PINCH_MAX = 1.1      # ... and as fully open (127)
+TWIST_MIN_DEG = 10   # twist (degrees from upright, toward thumb-down) that still sends 0, so a slight lean does nothing
+TWIST_MAX_DEG = 80   # twist that sends 127 (thumb pointing down is about 90)
+TWIST_MIN_CUTOFF = 1.0   # One-Euro settings for twist, same meaning as the pinch ones
+TWIST_BETA = 1.0
 FIST_HOLD_FRAMES = 3     # frames in a row a fist must be seen before it counts as closed
 RELEASE_FRAMES = 3       # frames in a row an open hand must be seen before it counts as open
 SOLO_SECONDS = 10        # a learn-key solo switches itself off after this long
@@ -197,16 +202,44 @@ def open_midi_port():
     )
 
 
+def hand_twist(lm, w, h):
+    """How far the hand is turned like a dial, in degrees: 0 = upright, about 90 = thumb down.
+
+    The hand's axis runs from the wrist (0) to the middle knuckle (9), and its
+    angle on screen says how far the hand has turned. Which way counts as
+    positive depends on which side the thumb is on, found from the line across
+    the knuckles (pinky 17 -> index 5): leaning the fingers toward the thumb's
+    side swings the thumb down. So it works for either hand, palm or back to
+    the camera. Turning the other way (thumb up) gives a negative angle.
+    """
+    # In pixels, since normalized x and y are fractions of different lengths
+    ux, uy = (lm[9].x - lm[0].x) * w, (lm[9].y - lm[0].y) * h    # wrist -> middle knuckle
+    ax, ay = (lm[5].x - lm[17].x) * w, (lm[5].y - lm[17].y) * h  # pinky knuckle -> index knuckle
+
+    # Angle of the axis from straight up: 0 = upright, + = leaning right on screen.
+    # Screen y grows downward, so "up" is -uy.
+    angle = math.degrees(math.atan2(ux, -uy))
+
+    # Cross product of the axis and the knuckle line: its sign says whether the
+    # thumb is on the hand's left or right, and it doesn't change as the hand turns
+    thumb_side = 1 if ux * ay - uy * ax > 0 else -1
+    return angle * thumb_side
+
+
 class HandState:
     """What the program remembers about one hand between frames.
 
-    Holds the smoothed pinch value (0-1), the debounced fist state and this
-    hand's fist calibration.
+    Holds the smoothed pinch and twist values (0-1), the debounced fist state
+    and this hand's fist calibration.
     """
 
     def __init__(self, calibration):
-        self.values = {"pinch": 0.0}  # 0-1; kept when the hand leaves view
-        self.pinch_filter = OneEuroFilter(PINCH_MIN_CUTOFF, PINCH_BETA)  # smooths pinch jitter
+        self.values = {"pinch": 0.0, "twist": 0.0}  # 0-1; kept when the hand leaves view
+        self.filters = {  # one One-Euro filter per smoothed value, to remove jitter
+            "pinch": OneEuroFilter(PINCH_MIN_CUTOFF, PINCH_BETA),
+            "twist": OneEuroFilter(TWIST_MIN_CUTOFF, TWIST_BETA),
+        }
+        self.twist_deg = 0.0      # this frame's raw twist in degrees, shown in the panel
         self.calibration = calibration  # {"fist": openness of your fist, "open": of your open hand}
         self.openness = None      # this frame's raw openness, recorded during calibration
         self.fist_closed = False  # debounced fist state; this is what gets sent
@@ -226,8 +259,14 @@ class HandState:
         palm_size = dist(0, 9) or 1.0  # avoid dividing by zero
         raw_pinch = rescale(dist(4, 8) / palm_size, PINCH_MIN, PINCH_MAX)
 
-        # Smoothing: One-Euro filter, steady when the hand is still, quick when it moves
-        self.values["pinch"] = self.pinch_filter(raw_pinch, t)
+        # Twist: turning the hand like a dial, from upright (thumb out) toward
+        # thumb-down. See hand_twist() for how the angle is measured.
+        self.twist_deg = hand_twist(lm, w, h)
+        raw_twist = rescale(self.twist_deg, TWIST_MIN_DEG, TWIST_MAX_DEG)
+
+        # Smoothing: One-Euro filters, steady when the hand is still, quick when it moves
+        self.values["pinch"] = self.filters["pinch"](raw_pinch, t)
+        self.values["twist"] = self.filters["twist"](raw_twist, t)
 
         # Openness: average fingertip-to-wrist distance over hand size. Curled
         # fingers pull the tips in, so a fist reads low and an open hand high.
@@ -257,17 +296,18 @@ class HandState:
     def lost(self):
         """Called each frame this hand isn't visible.
 
-        Keeps the last pinch so its knob stays where it was, but releases the
-        fist so an effect can't get stuck off.
+        Keeps the last pinch and twist so their knobs stay where they were, but
+        releases the fist so an effect can't get stuck off.
         """
-        self.pinch_filter.reset()  # start fresh when the hand comes back
+        for f in self.filters.values():
+            f.reset()  # start fresh when the hand comes back
         self.openness = None
         self.fist_closed = False
         self.fist_frames = 0
         self.open_frames = 0
 
     def midi_values(self):
-        """Current values as MIDI numbers 0-127, e.g. {"pinch": 13, "fist": 127}."""
+        """Current values as MIDI numbers 0-127, e.g. {"pinch": 13, "twist": 64, "fist": 127}."""
         out = {k: int(round(v * 127)) for k, v in self.values.items()}
         out["fist"] = 0 if self.fist_closed else 127
         return out
@@ -353,6 +393,7 @@ def finish_calibration(hands, samples):
 CTRL_LABELS = {
     "pinch": "Pinch thumb + index",
     "fist": "Close all fingers (fist)",
+    "twist": "Twist hand (thumb down)",
 }
 # (side, gesture) -> learn key character, e.g. ("Left", "pinch") -> "3"
 KEY_FOR = {v: chr(k) for k, v in LEARN_KEYS.items()}
