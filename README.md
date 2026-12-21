@@ -33,3 +33,22 @@ To map a gesture: press Cmd+M in Ableton, click a knob, press the gesture's lear
 | `0` | Un-solo |
 | `space` | Freeze MIDI output |
 | `q` | Quit |
+
+## Smoothing
+
+Hand tracking jitters slightly from frame to frame, which makes the mapped knobs twitch, so the pinch value is smoothed before it is sent.
+
+Initially I used a fixed smoothing value (an exponential moving average that kept 60% of the previous value each frame). This had two problems:
+
+- **It forced a trade-off.** Heavy smoothing stopped the jitter but made fast pinches lag; light smoothing kept up but let the jitter through.
+- **It depended on the camera.** The smoothing was applied per frame, so its feel changed with frame rate. In dim light the webcam drops to ~15 fps, which made the same setting feel noticeably laggier than at 30 fps.
+
+So I switched to a [One-Euro filter](https://gery.casiez.net/1euro/) (Casiez et al., 2012), which adapts to how fast the hand is moving:
+
+- **Hand still:** heavy smoothing, so the value holds steady.
+- **Hand moving fast:** the smoothing backs off, so the value follows with little lag.
+- **Time-based:** it uses the real time between frames, so it feels the same whatever the frame rate.
+
+In a simulation at 15 fps, a fast pinch settled in about 4 frames instead of 6 with the old smoothing, with less jitter while the hand was still. The filter adds no measurable latency (about 0.06 ms per frame).
+
+Tuning lives at the top of `hand_midi.py`: `PINCH_MIN_CUTOFF` (lower = steadier when still) and `PINCH_BETA` (higher = less lag on fast moves).
