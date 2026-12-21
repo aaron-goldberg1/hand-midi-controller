@@ -1,0 +1,397 @@
+"""
+Hand-gesture MIDI controller for Ableton (or any DAW).
+
+Watches up to two hands through the webcam with MediaPipe and turns gestures
+into MIDI CC messages on channel 1, sent through the macOS IAC Driver:
+
+                                    Left hand   Right hand
+  Pinch (thumb tip <-> index tip)    CC 22       CC 25     0 = pinched, 127 = wide open
+  Fist  (all four fingers curled)    CC 26       CC 27     0 while closed, 127 while open
+
+In the window the left hand is drawn in blue and the right hand in orange.
+A panel in the top-right corner lists every active gesture with its CC number,
+learn key, a level bar and the value being sent.
+
+One-time setup (macOS):
+  1. pip install mido python-rtmidi
+  2. Open "Audio MIDI Setup" -> Window -> Show MIDI Studio -> double-click
+     "IAC Driver" -> tick "Device is online".
+  3. Ableton -> Settings -> Link, Tempo & MIDI -> for the input
+     "IAC Driver (Bus 1)" turn on "Remote".
+
+Mapping a gesture to an Ableton knob:
+  1. Cmd+M in Ableton, then click the knob.
+  2. Click the Hand MIDI window and press the gesture's learn key. This "solos"
+     it: only that gesture sends MIDI, so Ableton can't grab the wrong one
+     (making a fist also changes the pinch reading, for example).
+  3. Do the gesture. The knob gets a label such as "1/27".
+  4. Cmd+M to leave map mode, then 0 to un-solo (it also ends by itself
+     after 10 seconds). While soloed, every other gesture is silent.
+
+Keys (press them with the Hand MIDI window focused):
+  3, 4   solo left pinch / left fist
+  7, 8   solo right pinch / right fist
+  0      un-solo now, so every gesture sends again
+  space  freeze / unfreeze all MIDI output
+  q      quit
+"""
+import math
+import time
+
+import cv2
+import mediapipe as mp
+import mido
+from mediapipe.tasks import python as mp_python
+from mediapipe.tasks.python import vision
+
+# --- Files and MIDI output ---------------------------------------------------
+MODEL_PATH = "hand_landmarker.task"  # MediaPipe hand model, next to this script
+MIDI_PORT_HINT = "IAC"   # use the first MIDI output whose name contains this
+MIDI_CHANNEL = 0         # mido counts channels 0-15, so 0 is "channel 1"
+
+# --- Hand landmarks ------------------------------------------------------------
+# MediaPipe finds 21 points per hand: 0 = wrist, 4 = thumb tip, 8 = index tip,
+# 9 = middle-finger knuckle, 12 = middle tip, 16 = ring tip, 20 = pinky tip.
+# Pairs of points joined by a line when drawing the hand skeleton:
+HAND_CONNECTIONS = [
+    (0, 1), (1, 2), (2, 3), (3, 4),
+    (0, 5), (5, 6), (6, 7), (7, 8),
+    (5, 9), (9, 10), (10, 11), (11, 12),
+    (9, 13), (13, 14), (14, 15), (15, 16),
+    (13, 17), (0, 17), (17, 18), (18, 19), (19, 20),
+]
+FINGER_TIPS = [8, 12, 16, 20]  # index, middle, ring, pinky (thumb not used)
+
+# --- Gestures -> MIDI ------------------------------------------------------------
+# CC number for each gesture of each hand
+CCS = {
+    "Left":  {"pinch": 22, "fist": 26},
+    "Right": {"pinch": 25, "fist": 27},
+}
+# Learn keys: pressing one solos that gesture for MIDI mapping (see top of file)
+LEARN_KEYS = {
+    ord("3"): ("Left", "pinch"), ord("4"): ("Left", "fist"),
+    ord("7"): ("Right", "pinch"), ord("8"): ("Right", "fist"),
+}
+
+# --- Tuning ----------------------------------------------------------------------
+SMOOTHING = 0.6      # 0 = raw and twitchy, closer to 1 = smoother but laggier
+PINCH_MIN = 0.15     # thumb-index gap / hand size that counts as fully pinched (0)
+PINCH_MAX = 1.1      # ... and as fully open (127)
+FIST_HOLD_FRAMES = 3     # frames in a row a fist must be seen before it counts as closed
+RELEASE_FRAMES = 3       # frames in a row an open hand must be seen before it counts as open
+SOLO_SECONDS = 10        # a learn-key solo switches itself off after this long
+
+# OpenCV colours are (Blue, Green, Red): left hand = blue, right hand = orange
+HAND_COLORS = {"Left": (255, 160, 0), "Right": (0, 140, 255)}
+
+
+def fingers_up(landmarks):
+    """Return [index, middle, ring, pinky] as True/False for "pointing up".
+
+    A finger is up if its tip is higher on screen than its middle joint (the
+    landmark two below the tip). Image y grows downward, so higher = smaller y.
+    Assumes the hand is roughly upright.
+    """
+    return [landmarks[tip].y < landmarks[tip - 2].y for tip in FINGER_TIPS]
+
+
+def clamp01(v):
+    """Limit v to the range 0-1."""
+    return max(0.0, min(1.0, v))
+
+
+def rescale(v, lo, hi):
+    """Map v from the range lo-hi onto 0-1 (lo -> 0, hi -> 1), clamped."""
+    return clamp01((v - lo) / (hi - lo))
+
+
+def open_midi_port():
+    """Open the IAC Driver MIDI output, or stop with a message saying how to enable it."""
+    names = mido.get_output_names()
+    for name in names:
+        if MIDI_PORT_HINT.lower() in name.lower():
+            print(f"Sending MIDI to: {name}")
+            return mido.open_output(name)
+    raise SystemExit(
+        f"No MIDI output containing '{MIDI_PORT_HINT}' found.\n"
+        f"Available outputs: {names or 'none'}\n"
+        "Enable the IAC Driver in Audio MIDI Setup (see top of this file)."
+    )
+
+
+class HandState:
+    """What the program remembers about one hand between frames.
+
+    Holds the smoothed pinch value (0-1) and the debounced fist state.
+    """
+
+    def __init__(self):
+        self.values = {"pinch": 0.0}  # 0-1; kept when the hand leaves view
+        self.smoothed = False    # False = no previous value yet, so use the next reading as-is
+        self.fist_closed = False  # debounced fist state; this is what gets sent
+        self.fist_frames = 0      # fist frames seen in a row
+        self.open_frames = 0      # open-hand frames seen in a row
+
+    def update(self, lm, w, h):
+        """Measure this frame's landmarks. Returns the raw (not debounced) fist reading."""
+        # Pinch: thumb-to-index gap divided by hand size (wrist to knuckle 9),
+        # so it reads the same near or far from the camera. Distances are in
+        # pixels because normalized x and y are fractions of different lengths.
+        def dist(a, b):
+            return math.hypot((lm[a].x - lm[b].x) * w, (lm[a].y - lm[b].y) * h)
+        palm_size = dist(0, 9) or 1.0  # avoid dividing by zero
+        raw = {"pinch": rescale(dist(4, 8) / palm_size, PINCH_MIN, PINCH_MAX)}
+
+        # Smoothing: move part of the way toward each new reading so knobs don't jitter
+        for k, v in raw.items():
+            if self.smoothed:
+                self.values[k] = SMOOTHING * self.values[k] + (1 - SMOOTHING) * v
+            else:
+                self.values[k] = v
+        self.smoothed = True
+
+        # Fist: closed only after FIST_HOLD_FRAMES fist frames in a row, open again
+        # only after RELEASE_FRAMES open frames in a row, so one bad frame can't flip it
+        is_fist = not any(fingers_up(lm))
+        if is_fist:
+            self.fist_frames += 1
+            self.open_frames = 0
+            if self.fist_frames >= FIST_HOLD_FRAMES:
+                self.fist_closed = True
+        else:
+            self.open_frames += 1
+            self.fist_frames = 0
+            if self.open_frames >= RELEASE_FRAMES:
+                self.fist_closed = False
+        return is_fist
+
+    def lost(self):
+        """Called each frame this hand isn't visible.
+
+        Keeps the last pinch so its knob stays where it was, but releases the
+        fist so an effect can't get stuck off.
+        """
+        self.smoothed = False
+        self.fist_closed = False
+        self.fist_frames = 0
+        self.open_frames = 0
+
+    def midi_values(self):
+        """Current values as MIDI numbers 0-127, e.g. {"pinch": 13, "fist": 127}."""
+        out = {k: int(round(v * 127)) for k, v in self.values.items()}
+        out["fist"] = 0 if self.fist_closed else 127
+        return out
+
+
+def assign_sides(result):
+    """Return [(side, landmarks), ...] with at most one Left and one Right.
+
+    With two hands visible, go by screen position (the frame is mirrored, so the
+    hand on the left of the screen is the user's left hand). This stays right
+    even when MediaPipe gives both hands the same label. With one hand, use
+    MediaPipe's label, which comes out reversed for our mirrored frame.
+    """
+    found = result.hand_landmarks
+    if len(found) >= 2:
+        two = sorted(found[:2], key=lambda lm: lm[9].x)
+        return [("Left", two[0]), ("Right", two[1])]
+    out = []
+    for lm, handed in zip(found, result.handedness):
+        side = {"Left": "Right", "Right": "Left"}.get(handed[0].category_name)
+        if side:
+            out.append((side, lm))
+    return out
+
+
+# --- On-screen panel ---------------------------------------------------------------
+# Plain-language name of each gesture, shown in the panel
+CTRL_LABELS = {
+    "pinch": "Pinch thumb + index",
+    "fist": "Close all fingers (fist)",
+}
+# (side, gesture) -> learn key character, e.g. ("Left", "pinch") -> "3"
+KEY_FOR = {v: chr(k) for k, v in LEARN_KEYS.items()}
+
+FONT = cv2.FONT_HERSHEY_SIMPLEX
+WHITE = (255, 255, 255)
+GREY = (170, 170, 170)
+YELLOW = (0, 255, 255)  # BGR
+PANEL_W = 500  # panel width in pixels
+ROW_H = 22     # height of one text row in pixels
+
+
+def draw_hud(frame, hands, solo, frozen, solo_left=0):
+    """Draw the top-right panel: status line, then each active gesture per hand
+    with its CC number, learn key, level bar and current value.
+
+    solo is the soloed (side, gesture) or None; solo_left is seconds until it ends.
+    """
+    w = frame.shape[1]
+    rows = sum(1 + len(CCS[side]) for side in ("Left", "Right"))  # hand title + one row per gesture
+    panel_h = 24 + (ROW_H + 4) + ROW_H * rows + 14
+    x0 = max(0, w - PANEL_W - 10)
+    y0 = 10
+
+    # Darken the area behind the panel so the text is readable on any background
+    roi = frame[y0:y0 + panel_h, x0:x0 + PANEL_W]
+    roi[:] = (roi * 0.3).astype(roi.dtype)
+
+    tx = x0 + 12
+    y = y0 + 24
+
+    # Status line: green when live, yellow when frozen or soloed
+    if frozen:
+        status, status_color = "MIDI FROZEN (space to resume)", YELLOW
+    elif solo:
+        side, ctrl = solo
+        status = f"SOLO: {side} {ctrl} -> CC{CCS[side][ctrl]}  ({solo_left:.0f}s, 0 to cancel)"
+        status_color = YELLOW
+    else:
+        status, status_color = "MIDI live", (0, 220, 0)
+    cv2.putText(frame, status, (tx, y), FONT, 0.5, status_color, 1, cv2.LINE_AA)
+    y += ROW_H + 4
+
+    for side in ("Left", "Right"):
+        color = HAND_COLORS[side]
+        vals = hands[side].midi_values()
+        cv2.putText(frame, f"{side.upper()} HAND", (tx, y), FONT, 0.55, color, 2, cv2.LINE_AA)
+        y += ROW_H
+        for ctrl, cc in CCS[side].items():
+            highlight = solo == (side, ctrl)  # soloed row is drawn in yellow
+            label = f"{CTRL_LABELS[ctrl]} -> CC{cc}  [key {KEY_FOR.get((side, ctrl), '-')}]"
+            cv2.putText(frame, label, (tx + 8, y), FONT, 0.45,
+                        YELLOW if highlight else WHITE, 1, cv2.LINE_AA)
+
+            # Level bar (filled in proportion to 0-127) and the value as text
+            bx, bw = x0 + PANEL_W - 150, 70
+            cv2.rectangle(frame, (bx, y - 11), (bx + bw, y + 1), (90, 90, 90), 1)
+            cv2.rectangle(frame, (bx, y - 11), (bx + int(bw * vals[ctrl] / 127), y + 1), color, -1)
+            if ctrl == "fist":
+                value_text = "CLOSED" if vals[ctrl] == 0 else "open"
+            else:
+                value_text = str(vals[ctrl])
+            cv2.putText(frame, value_text, (bx + bw + 8, y), FONT, 0.45, WHITE, 1, cv2.LINE_AA)
+            y += ROW_H
+
+    cv2.putText(frame, "space freeze   0 un-solo   q quit", (tx, y + 4),
+                FONT, 0.42, GREY, 1, cv2.LINE_AA)
+
+
+def main():
+    # Connect to MIDI first, so a missing IAC Driver stops us before the camera turns on
+    port = open_midi_port()
+
+    # VIDEO mode tracks hands from frame to frame instead of searching from scratch
+    options = vision.HandLandmarkerOptions(
+        base_options=mp_python.BaseOptions(model_asset_path=MODEL_PATH),
+        running_mode=vision.RunningMode.VIDEO,
+        num_hands=2,
+        min_hand_detection_confidence=0.6,  # how sure it must be to report a new hand
+        min_hand_presence_confidence=0.6,   # how sure it must be the hand is still there
+        min_tracking_confidence=0.5,        # how closely it must match the last frame's hand
+    )
+    landmarker = vision.HandLandmarker.create_from_options(options)
+
+    cap = cv2.VideoCapture(0)  # first camera macOS lists
+    if not cap.isOpened():
+        raise SystemExit("Couldn't open the webcam. Check camera permissions.")
+
+    hands = {"Left": HandState(), "Right": HandState()}
+    last_sent = {}      # CC number -> last value sent, so only changes are sent
+    solo = None         # soloed (side, gesture), or None when everything sends
+    solo_until = 0.0    # time when the solo switches itself off
+    frozen = False      # True = send no MIDI at all
+    start = time.time()
+    last_ts = -1        # last timestamp given to MediaPipe (ms)
+
+    try:
+        while True:
+            # 1. Grab a frame and mirror it so the window behaves like a mirror
+            ok, frame = cap.read()
+            if not ok:
+                break
+
+            frame = cv2.flip(frame, 1)
+            h, w = frame.shape[:2]
+
+            # 2. Find the hands. MediaPipe wants RGB (OpenCV gives BGR) and a
+            #    timestamp in ms that always goes up, even for two frames in the same ms
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+            ts = max(int((time.time() - start) * 1000), last_ts + 1)
+            last_ts = ts
+            result = landmarker.detect_for_video(mp_image, ts)
+
+            # 3. Measure each hand and draw its skeleton, pinch line and knuckle dot
+            #    (the dot gets bigger while the hand reads as a fist)
+            seen = set()
+            for side, lm in assign_sides(result):
+                if side in seen:
+                    continue
+                seen.add(side)
+
+                is_fist = hands[side].update(lm, w, h)
+
+                pts = [(int(p.x * w), int(p.y * h)) for p in lm]  # landmarks in pixels
+                color = HAND_COLORS[side]
+                for a, b in HAND_CONNECTIONS:
+                    cv2.line(frame, pts[a], pts[b], color, 2)
+                cv2.line(frame, pts[4], pts[8], (255, 255, 255), 1)
+                cv2.circle(frame, pts[9], 10 if is_fist else 6, color, -1)
+
+            # 4. Hands not seen this frame keep their values but release the fist
+            for side, state in hands.items():
+                if side not in seen:
+                    state.lost()
+
+            # End the solo once its time is up
+            if solo and time.time() >= solo_until:
+                solo = None
+
+            # 5. Send MIDI: while soloed, send only the soloed gesture, and only
+            #    send values that changed
+            if not frozen:
+                for side, state in hands.items():
+                    for ctrl, value in state.midi_values().items():
+                        if solo and solo != (side, ctrl):
+                            continue
+                        cc = CCS[side][ctrl]
+                        if last_sent.get(cc) != value:
+                            port.send(mido.Message("control_change", channel=MIDI_CHANNEL,
+                                                   control=cc, value=value))
+                            last_sent[cc] = value
+
+            # 6. Draw the panel and show the window
+            draw_hud(frame, hands, solo, frozen, max(0.0, solo_until - time.time()))
+            cv2.imshow("Hand MIDI", frame)
+
+            # 7. Keyboard. waitKey also gives OpenCV time to redraw the window.
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord("q"):
+                break
+            elif key == ord(" "):
+                frozen = not frozen
+            elif key == ord("0"):
+                solo = None
+            elif key in LEARN_KEYS:
+                solo = LEARN_KEYS[key]
+                solo_until = time.time() + SOLO_SECONDS
+                # Send it once right away so Ableton's MIDI Map has something to pick up
+                side, ctrl = solo
+                cc = CCS[side][ctrl]
+                value = hands[side].midi_values()[ctrl]
+                port.send(mido.Message("control_change", channel=MIDI_CHANNEL,
+                                       control=cc, value=value))
+                last_sent[cc] = value
+    finally:
+        # Always turn the camera off and close everything, however the loop ended
+        cap.release()
+        cv2.destroyAllWindows()
+        landmarker.close()
+        port.close()
+
+
+# Run main() only when this file is started directly, not when it's imported
+if __name__ == "__main__":
+    main()
