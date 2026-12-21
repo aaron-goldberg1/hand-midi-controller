@@ -14,8 +14,8 @@ in view, hold them open, then make a fist, 3 seconds each). It's saved to calibr
 Once closed, lifting one finger keeps it closed; most fingers must open.
 
 In the window the left hand is drawn in blue and the right hand in orange.
-A panel in the top-right corner lists every active gesture with its CC number,
-learn key, a level bar and the value being sent.
+A panel in the top-right corner shows whether MIDI is live, a small level bar
+for each hand's gestures, and the keys and what they do.
 
 One-time setup (macOS):
   1. pip install mido python-rtmidi
@@ -49,9 +49,12 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import random
+
 import cv2
 import mediapipe as mp
 import mido
+import numpy as np
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision
 
@@ -113,8 +116,20 @@ CALIBRATION_STEPS = [    # (step, on-screen instruction), in order
 CALIBRATION_SECONDS = 3  # length of each calibration step
 CALIBRATION_SETTLE = 1.0 # seconds at the start of the open and fist steps to change pose (not recorded)
 
-# OpenCV colours are (Blue, Green, Red): left hand = blue, right hand = orange
-HAND_COLORS = {"Left": (255, 160, 0), "Right": (0, 140, 255)}
+# --- Colour scheme: deep navy + warm orange ---------------------------------------
+# OpenCV colours are (Blue, Green, Red), so each is written as BGR with the
+# usual RGB in the comment.
+NAVY = (46, 22, 10)          # RGB 10, 22, 46   panel backgrounds
+NAVY_LINE = (125, 75, 38)    # RGB 38, 75, 125  panel outlines, dividers, keycaps
+NAVY_UNLIT = (62, 50, 40)    # RGB 40, 50, 62   unlit bar segments (dark slate)
+BLUE = (165, 132, 104)       # RGB 104, 132, 165 deep grey-blue: the left hand
+GREEN = (130, 210, 90)       # RGB 90, 210, 130  the "MIDI LIVE" indicator
+ORANGE = (46, 122, 238)      # RGB 238, 122, 46  sleek burnt orange: the right hand, titles, highlights
+TEXT = (250, 245, 240)       # near-white main text
+TEXT_DIM = (205, 180, 155)   # RGB 155, 180, 205 secondary text (blue-grey)
+CREAM = (205, 235, 255)      # RGB 255, 235, 205 the dashed pinch line
+
+HAND_COLORS = {"Left": BLUE, "Right": ORANGE}
 
 
 def clamp01(v):
@@ -388,82 +403,117 @@ def finish_calibration(hands, samples):
     return "Calibration failed: no hands seen, c to retry"
 
 
-# --- On-screen panel ---------------------------------------------------------------
-# Plain-language name of each gesture, shown in the panel
-CTRL_LABELS = {
-    "pinch": "Pinch thumb + index",
-    "fist": "Close all fingers (fist)",
-    "twist": "Twist hand (thumb down)",
-}
-# (side, gesture) -> learn key character, e.g. ("Left", "pinch") -> "3"
-KEY_FOR = {v: chr(k) for k, v in LEARN_KEYS.items()}
+# --- On-screen panels --------------------------------------------------------------
+# Top left: the keys and what they do. Top right: status and each hand's gesture
+# levels. Styled like a HUD: dark see-through panels with a thin outline,
+# segmented level bars and keycap-style keys.
+KEY_HELP = [
+    ("3 4 5", "map left pinch / fist / twist"),
+    ("7 8 9", "map right pinch / fist / twist"),
+    ("0", "stop mapping"),
+    ("c", "calibrate fist"),
+    ("space", "pause MIDI"),
+    ("q", "quit"),
+]
 
 FONT = cv2.FONT_HERSHEY_SIMPLEX
-WHITE = (255, 255, 255)
-GREY = (170, 170, 170)
-YELLOW = (0, 255, 255)  # BGR
-PANEL_W = 500  # panel width in pixels
-ROW_H = 22     # height of one text row in pixels
+PANEL_OPACITY = 0.78  # how much navy covers the video behind a panel (0-1)
+GESTURE_PANEL_W = 340  # widths in pixels
+KEYS_PANEL_W = 320
+ROW_H = 22             # height of one text row in pixels
+
+
+def put_fitted(frame, text, org, scale, color, max_w):
+    """putText, shrunk if needed so the text is no wider than max_w pixels."""
+    tw = cv2.getTextSize(text, FONT, scale, 1)[0][0]
+    if tw > max_w:
+        scale *= max_w / tw
+    cv2.putText(frame, text, org, FONT, scale, color, 1, cv2.LINE_AA)
+
+
+def draw_panel(frame, x0, y0, pw, ph, title=None):
+    """Dark see-through box with a thin outline and an optional small title
+    with a divider line under it."""
+    h, w = frame.shape[:2]
+    x0, y0 = max(0, x0), max(0, y0)
+    x1, y1 = min(w, x0 + pw), min(h, y0 + ph)
+    roi = frame[y0:y1, x0:x1]
+    # Tint the video behind the panel navy, so text reads on any background
+    roi[:] = (roi * (1 - PANEL_OPACITY) + np.array(NAVY) * PANEL_OPACITY).astype(roi.dtype)
+    cv2.rectangle(frame, (x0, y0), (x1 - 1, y1 - 1), NAVY_LINE, 1)
+    if title:
+        cv2.putText(frame, title, (x0 + 12, y0 + 18), FONT, 0.4, ORANGE, 1, cv2.LINE_AA)
+        cv2.line(frame, (x0 + 12, y0 + 25), (x1 - 12, y0 + 25), NAVY_LINE, 1)
+
+
+def draw_bar(frame, x, y, value, color, segments=10):
+    """Segmented level bar for a MIDI value 0-127, bottom edge at y. Returns its width."""
+    seg_w, gap, seg_h = 5, 2, 10
+    lit = round(value / 127 * segments)
+    for i in range(segments):
+        sx = x + i * (seg_w + gap)
+        cv2.rectangle(frame, (sx, y - seg_h), (sx + seg_w - 1, y), color if i < lit else NAVY_UNLIT, -1)
+    return segments * (seg_w + gap) - gap
 
 
 def draw_hud(frame, hands, solo, frozen, solo_left=0, message=None):
-    """Draw the top-right panel: status line, then each active gesture per hand
-    with its CC number, learn key, level bar and current value.
+    """Top-right panel: a status line, then one row per hand with segmented
+    bars for pinch and twist and a fist indicator.
 
     solo is the soloed (side, gesture) or None; solo_left is seconds until it ends.
     message, if given, replaces the status line (used for calibration).
     """
     w = frame.shape[1]
-    rows = sum(1 + len(CCS[side]) for side in ("Left", "Right"))  # hand title + one row per gesture
-    panel_h = 24 + (ROW_H + 4) + ROW_H * rows + 14
-    x0 = max(0, w - PANEL_W - 10)
-    y0 = 10
-
-    # Darken the area behind the panel so the text is readable on any background
-    roi = frame[y0:y0 + panel_h, x0:x0 + PANEL_W]
-    roi[:] = (roi * 0.3).astype(roi.dtype)
-
+    x0, y0 = w - GESTURE_PANEL_W - 10, 10
+    draw_panel(frame, x0, y0, GESTURE_PANEL_W, 45 + ROW_H * 2 + 12, "HAND MIDI // GESTURES")
     tx = x0 + 12
-    y = y0 + 24
+    y = y0 + 45
 
-    # Status line: green when live, yellow when frozen, soloed or showing a message
+    # Status: a dot and text, green when live, orange when paused, mapping or showing a message
     if message:
-        status, status_color = message, YELLOW
+        status, color = message, ORANGE
     elif frozen:
-        status, status_color = "MIDI FROZEN (space to resume)", YELLOW
+        status, color = "MIDI PAUSED", ORANGE
     elif solo:
         side, ctrl = solo
-        status = f"SOLO: {side} {ctrl} -> CC{CCS[side][ctrl]}  ({solo_left:.0f}s, 0 to cancel)"
-        status_color = YELLOW
+        status, color = f"MAPPING {side.upper()} {ctrl.upper()}  CC{CCS[side][ctrl]}  {solo_left:.0f}s", ORANGE
     else:
-        status, status_color = "MIDI live", (0, 220, 0)
-    cv2.putText(frame, status, (tx, y), FONT, 0.5, status_color, 1, cv2.LINE_AA)
-    y += ROW_H + 4
+        status, color = "MIDI LIVE", GREEN
+    cv2.circle(frame, (tx + 4, y - 4), 4, color, -1, cv2.LINE_AA)
+    put_fitted(frame, status, (tx + 14, y), 0.45, color, GESTURE_PANEL_W - 38)
 
+    # One row per hand: bars for pinch and twist, then a box that lights up for a fist.
+    # The gesture being mapped is labelled in orange.
     for side in ("Left", "Right"):
-        color = HAND_COLORS[side]
-        vals = hands[side].midi_values()
-        cv2.putText(frame, f"{side.upper()} HAND", (tx, y), FONT, 0.55, color, 2, cv2.LINE_AA)
         y += ROW_H
-        for ctrl, cc in CCS[side].items():
-            highlight = solo == (side, ctrl)  # soloed row is drawn in yellow
-            label = f"{CTRL_LABELS[ctrl]} -> CC{cc}  [key {KEY_FOR.get((side, ctrl), '-')}]"
-            cv2.putText(frame, label, (tx + 8, y), FONT, 0.45,
-                        YELLOW if highlight else WHITE, 1, cv2.LINE_AA)
+        hand_color = HAND_COLORS[side]
+        vals = hands[side].midi_values()
+        cv2.putText(frame, side[0], (tx, y), FONT, 0.5, hand_color, 2, cv2.LINE_AA)
+        x = tx + 22
+        for ctrl in ("pinch", "twist"):
+            label_color = ORANGE if solo == (side, ctrl) else TEXT_DIM
+            cv2.putText(frame, ctrl.upper(), (x, y), FONT, 0.36, label_color, 1, cv2.LINE_AA)
+            x += 44
+            x += draw_bar(frame, x, y, vals[ctrl], hand_color) + 14
+        closed = vals["fist"] == 0
+        cv2.rectangle(frame, (x, y - 10), (x + 10, y), hand_color if closed else NAVY_LINE,
+                      -1 if closed else 1)
+        fist_color = ORANGE if solo == (side, "fist") else (TEXT if closed else TEXT_DIM)
+        cv2.putText(frame, "FIST", (x + 16, y), FONT, 0.36, fist_color, 1, cv2.LINE_AA)
 
-            # Level bar (filled in proportion to 0-127) and the value as text
-            bx, bw = x0 + PANEL_W - 150, 70
-            cv2.rectangle(frame, (bx, y - 11), (bx + bw, y + 1), (90, 90, 90), 1)
-            cv2.rectangle(frame, (bx, y - 11), (bx + int(bw * vals[ctrl] / 127), y + 1), color, -1)
-            if ctrl == "fist":
-                value_text = "CLOSED" if vals[ctrl] == 0 else "open"
-            else:
-                value_text = str(vals[ctrl])
-            cv2.putText(frame, value_text, (bx + bw + 8, y), FONT, 0.45, WHITE, 1, cv2.LINE_AA)
-            y += ROW_H
 
-    cv2.putText(frame, "c calibrate fist   space freeze   0 un-solo   q quit", (tx, y + 4),
-                FONT, 0.42, GREY, 1, cv2.LINE_AA)
+def draw_keys(frame):
+    """Top-left panel: each key drawn as a small keycap, with what it does."""
+    x0, y0 = 10, 10
+    draw_panel(frame, x0, y0, KEYS_PANEL_W, 45 + ROW_H * (len(KEY_HELP) - 1) + 12, "CONTROLS")
+    tx = x0 + 12
+    y = y0 + 45
+    for key, action in KEY_HELP:
+        kw = cv2.getTextSize(key, FONT, 0.4, 1)[0][0]
+        cv2.rectangle(frame, (tx, y - 13), (tx + kw + 10, y + 4), NAVY_LINE, 1)
+        cv2.putText(frame, key, (tx + 5, y), FONT, 0.4, ORANGE, 1, cv2.LINE_AA)
+        cv2.putText(frame, action, (tx + 66, y), FONT, 0.42, TEXT_DIM, 1, cv2.LINE_AA)
+        y += ROW_H
 
 
 def draw_prompt(frame, text):
@@ -474,8 +524,100 @@ def draw_prompt(frame, text):
     scale = min(1.0, (w - 60) / tw)  # shrink long text so it fits the window
     (tw, th), _ = cv2.getTextSize(text, FONT, scale, thick)
     x, y = (w - tw) // 2, h // 2
-    cv2.rectangle(frame, (x - 16, y - th - 16), (x + tw + 16, y + 16), (0, 0, 0), -1)
-    cv2.putText(frame, text, (x, y), FONT, scale, YELLOW, thick, cv2.LINE_AA)
+    draw_panel(frame, x - 24, y - th - 22, tw + 48, th + 44)
+    cv2.putText(frame, text, (x, y), FONT, scale, ORANGE, thick, cv2.LINE_AA)
+
+
+# --- Hand sketch -------------------------------------------------------------------
+# The hand is drawn like a quick pencil sketch: each bone is two loose strokes
+# that overshoot the joints a little, sit slightly off-centre and bow slightly.
+# Every wobble is a fraction of the hand's size, so it looks the same near or far.
+SKETCH_STROKES = 2        # strokes per bone
+SKETCH_OVERSHOOT = 0.06   # max overshoot past each joint, as a fraction of hand size
+SKETCH_OFFSET = 0.02      # max sideways shift of a stroke's ends
+SKETCH_BEND = 0.025       # max bow in the middle of a stroke
+SKETCH_VARIANTS = 3       # sets of wobbles to cycle through...
+SKETCH_BOIL_SECONDS = 0.25  # ...one every this many seconds, so the lines gently "boil"
+                            # like hand-drawn animation (0 = keep one still set)
+
+
+def _make_sketch_wobbles(seed=7):
+    """Pre-pick every stroke's wobble: [variant][bone][stroke] = (overshoot at start,
+    overshoot at end, sideways shift at start, at end, bow). Picked once with a fixed
+    seed, so the strokes hold their shape instead of flickering every frame."""
+    rng = random.Random(seed)
+    return [[[(rng.uniform(0, SKETCH_OVERSHOOT), rng.uniform(0, SKETCH_OVERSHOOT),
+               rng.uniform(-SKETCH_OFFSET, SKETCH_OFFSET), rng.uniform(-SKETCH_OFFSET, SKETCH_OFFSET),
+               rng.uniform(-SKETCH_BEND, SKETCH_BEND))
+              for _ in range(SKETCH_STROKES)]
+             for _ in HAND_CONNECTIONS]
+            for _ in range(SKETCH_VARIANTS)]
+
+
+SKETCH_WOBBLES = _make_sketch_wobbles()
+
+
+def lighten(color, amount):
+    """Mix a BGR colour toward white by amount (0 = unchanged, 1 = white)."""
+    return tuple(int(c + (255 - c) * amount) for c in color)
+
+
+def sketch_stroke(frame, p, q, wobble, size, color, thick):
+    """One loose pencil stroke from p to q, shaped by wobble (see _make_sketch_wobbles)."""
+    over0, over1, off0, off1, bend = wobble
+    dx, dy = q[0] - p[0], q[1] - p[1]
+    length = math.hypot(dx, dy) or 1.0
+    nx, ny = -dy / length, dx / length  # unit vector at right angles to the bone
+    start, end = -over0 * size / length, 1 + over1 * size / length  # with the overshoot
+    points = []
+    for i in range(7):  # 7 points along the stroke are enough for a smooth bow
+        t = i / 6
+        along = start + (end - start) * t
+        side = (off0 + (off1 - off0) * t + bend * math.sin(math.pi * t)) * size
+        points.append((p[0] + dx * along + nx * side, p[1] + dy * along + ny * side))
+    cv2.polylines(frame, [np.array(points, np.int32)], False, color, thick, cv2.LINE_AA)
+
+
+def dashed_line(frame, p, q, color, dash=8, gap=6):
+    """Straight dashed line from p to q."""
+    length = math.hypot(q[0] - p[0], q[1] - p[1])
+    d = 0.0
+    while d < length:
+        a, b = d / length, min(d + dash, length) / length
+        cv2.line(frame,
+                 (int(p[0] + (q[0] - p[0]) * a), int(p[1] + (q[1] - p[1]) * a)),
+                 (int(p[0] + (q[0] - p[0]) * b), int(p[1] + (q[1] - p[1]) * b)),
+                 color, 1, cv2.LINE_AA)
+        d += dash + gap
+
+
+def draw_sketch_hand(frame, pts, color, fist_closed):
+    """Draw one hand as a sketch. pts are the 21 landmarks in pixels (floats)."""
+    size = math.hypot(pts[9][0] - pts[0][0], pts[9][1] - pts[0][1]) or 1.0  # hand size
+    variant = int(time.time() / SKETCH_BOIL_SECONDS) % SKETCH_VARIANTS if SKETCH_BOIL_SECONDS else 0
+    soft = lighten(color, 0.45)  # paler colour for the second, lighter stroke
+
+    # Bones: a firm stroke, then a lighter one over it
+    for bone, (a, b) in enumerate(HAND_CONNECTIONS):
+        for s, wobble in enumerate(SKETCH_WOBBLES[variant][bone]):
+            sketch_stroke(frame, pts[a], pts[b], wobble, size,
+                          color if s == 0 else soft, 2 if s == 0 else 1)
+
+    # Joints: small rings, a little bigger at the fingertips
+    for i, (x, y) in enumerate(pts):
+        r = max(2, int(size * (0.04 if i in (4, 8, 12, 16, 20) else 0.025)))
+        cv2.circle(frame, (int(x), int(y)), r, soft, 1, cv2.LINE_AA)
+
+    # Pinch: a dashed line across the thumb-index gap
+    dashed_line(frame, pts[4], pts[8], CREAM)
+
+    # Knuckle ring: drawn twice slightly apart like a quick doodle, filled for a fist
+    cx, cy = int(pts[9][0]), int(pts[9][1])
+    r = max(4, int(size * 0.07))
+    if fist_closed:
+        cv2.circle(frame, (cx, cy), r, color, -1, cv2.LINE_AA)
+    cv2.circle(frame, (cx, cy), r, color, 2, cv2.LINE_AA)
+    cv2.circle(frame, (cx + 2, cy - 1), r + 2, soft, 1, cv2.LINE_AA)
 
 
 # --- Latency timing ----------------------------------------------------------------
@@ -484,9 +626,9 @@ def stage_times(t0, t1, t2, t3, t4, t5):
     return {
         "camera":     (t1 - t0) * 1000,  # waiting for the camera frame
         "detect":     (t2 - t1) * 1000,  # MediaPipe hand detection
-        "gesture":    (t3 - t2) * 1000,  # gesture maths + skeleton drawing
+        "gesture":    (t3 - t2) * 1000,  # gesture maths
         "midi":       (t4 - t3) * 1000,  # sending MIDI
-        "draw":       (t5 - t4) * 1000,  # drawing the panel + showing the window
+        "draw":       (t5 - t4) * 1000,  # drawing the hands + panels, showing the window
         "processing": (t4 - t1) * 1000,  # frame received -> MIDI sent
         "loop":       (t5 - t0) * 1000,  # whole frame, start to end
     }
@@ -651,22 +793,17 @@ def main():
             result = landmarker.detect_for_video(mp_image, ts)
             t2 = time.perf_counter()  # hands found
 
-            # 3. Measure each hand and draw its skeleton, pinch line and knuckle dot
-            #    (the dot gets bigger while the hand reads as a fist)
+            # 3. Measure each hand. Its landmarks are kept for drawing in step 6,
+            #    after the MIDI is sent, so drawing never delays the MIDI.
             seen = set()
+            hand_pts = {}  # side -> 21 landmarks in pixels, for drawing
             for side, lm in assign_sides(result):
                 if side in seen:
                     continue
                 seen.add(side)
 
-                is_fist = hands[side].update(lm, w, h, t1)  # t1 = when this frame arrived
-
-                pts = [(int(p.x * w), int(p.y * h)) for p in lm]  # landmarks in pixels
-                color = HAND_COLORS[side]
-                for a, b in HAND_CONNECTIONS:
-                    cv2.line(frame, pts[a], pts[b], color, 2)
-                cv2.line(frame, pts[4], pts[8], (255, 255, 255), 1)
-                cv2.circle(frame, pts[9], 10 if is_fist else 6, color, -1)
+                hands[side].update(lm, w, h, t1)  # t1 = when this frame arrived
+                hand_pts[side] = [(p.x * w, p.y * h) for p in lm]
 
             # 4. Hands not seen this frame keep their values but release the fist
             for side, state in hands.items():
@@ -714,7 +851,11 @@ def main():
 
             t4 = time.perf_counter()  # MIDI sent
 
-            # 6. Draw the panel (plus the calibration prompt) and show the window
+            # 6. Draw each hand as a sketch (skeleton, joints, a dashed pinch line and
+            #    a knuckle ring, filled while it's a fist), then the panels and the
+            #    calibration prompt, and show the window
+            for side, pts in hand_pts.items():
+                draw_sketch_hand(frame, pts, HAND_COLORS[side], hands[side].fist_closed)
             message = None
             if calib:
                 secs = math.ceil(max(0.0, calib["until"] - time.time()))
@@ -722,6 +863,7 @@ def main():
                 message = "CALIBRATING fist (MIDI paused)"
             elif time.time() < notice_until:
                 message = notice
+            draw_keys(frame)
             draw_hud(frame, hands, solo, frozen, max(0.0, solo_until - time.time()), message)
             cv2.imshow("Hand MIDI", frame)
 
