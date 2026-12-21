@@ -16,5 +16,8 @@ air_draw.py
 # Personal fist calibration (made with the c key)
 calibration.json
 
+# Personal note pad layout (made with the mouse)
+pads.json
+
 # Local latency logs (curated results go in BENCHMARKS.md)
 latency_logs/

@@ -13,16 +13,24 @@ The fist is judged against your own hand: press c to calibrate (get your hands
 in view, hold them open, then make a fist, 3 seconds each). It's saved to calibration.json.
 Once closed, lifting one finger keeps it closed; most fingers must open.
 
-In the window the left hand is drawn in blue and the right hand in orange.
-A panel in the top-right corner shows whether MIDI is live, a small level bar
-for each hand's gestures, and the keys and what they do.
+Note pads: click "+ ADD PAD" in the window for a red box on screen. Poking it
+with either index fingertip plays a note (velocity 100); pulling
+out ends it. Drag a pad to move it, drag its corner to resize it, right-click
+to delete it. Adding a pad first opens a note picker (C0 to C4; C1 is the
+first pad of an Ableton Drum Rack). Pads are saved to pads.json.
+
+In the window the left hand is drawn in slate blue and the right hand in orange.
+The keys are listed top left, and the top-right panel shows whether MIDI is
+live and a small level bar for each hand's gestures.
 
 One-time setup (macOS):
-  1. pip install mido python-rtmidi
+  1. pip install -r requirements.txt
   2. Open "Audio MIDI Setup" -> Window -> Show MIDI Studio -> double-click
      "IAC Driver" -> tick "Device is online".
   3. Ableton -> Settings -> Link, Tempo & MIDI -> for the input
-     "IAC Driver (Bus 1)" turn on "Remote".
+     "IAC Driver (Bus 1)" turn on "Remote" (gestures) and "Track" (pads).
+  4. For the pads: a MIDI track with a Drum Rack, its MIDI From set to
+     "IAC Driver (Bus 1)" and Monitor set to In.
 
 Mapping a gesture to an Ableton knob:
   1. Cmd+M in Ableton, then click the knob.
@@ -41,10 +49,13 @@ Keys (press them with the Hand MIDI window focused):
   space  freeze / unfreeze all MIDI output
   q      quit
 """
+import copy
 import csv
 import json
 import math
+import os
 import statistics
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -55,6 +66,8 @@ import cv2
 import mediapipe as mp
 import mido
 import numpy as np
+os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")  # skip pygame's hello message
+import pygame
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision
 
@@ -116,6 +129,18 @@ CALIBRATION_STEPS = [    # (step, on-screen instruction), in order
 CALIBRATION_SECONDS = 3  # length of each calibration step
 CALIBRATION_SETTLE = 1.0 # seconds at the start of the open and fist steps to change pose (not recorded)
 
+# Note pads: boxes on screen that play a note when an index fingertip goes in.
+PADS_FILE = Path("pads.json")  # your pad layout, saved after every edit (not in git)
+NOTE_PICKER_LOW = 24     # lowest note offered when adding a pad: 24 = C0 (36 = C1, the first Drum Rack pad)
+NOTE_PICKER_HIGH = 72    # highest: 72 = C4
+PAD_SIZE = 0.15          # side of a new pad, as a fraction of the frame height
+PAD_MIN_SIZE = 0.05      # smallest a pad can be resized to, same units
+PAD_EDGE = 0.08          # to hit, the fingertip must be this far inside the pad; to release, this
+                         # far outside (fraction of the pad's size), so edge jitter can't retrigger it
+PAD_COOLDOWN = 0.08      # seconds after a hit before the same pad can sound again
+PAD_VELOCITY = 100       # how hard every pad hit plays (1-127)
+HANDLE_PX = 18           # size of the resize corner, in pixels
+
 # --- Colour scheme: deep navy + warm orange ---------------------------------------
 # OpenCV colours are (Blue, Green, Red), so each is written as BGR with the
 # usual RGB in the comment.
@@ -125,6 +150,7 @@ NAVY_UNLIT = (62, 50, 40)    # RGB 40, 50, 62   unlit bar segments (dark slate)
 BLUE = (165, 132, 104)       # RGB 104, 132, 165 deep grey-blue: the left hand
 GREEN = (130, 210, 90)       # RGB 90, 210, 130  the "MIDI LIVE" indicator
 ORANGE = (46, 122, 238)      # RGB 238, 122, 46  sleek burnt orange: the right hand, titles, highlights
+RED = (70, 70, 225)          # RGB 225, 70, 70   note pads
 TEXT = (250, 245, 240)       # near-white main text
 TEXT_DIM = (205, 180, 155)   # RGB 155, 180, 205 secondary text (blue-grey)
 
@@ -412,6 +438,8 @@ KEY_HELP = [
     ("0", "stop mapping"),
     ("c", "calibrate fist"),
     ("space", "pause MIDI"),
+    ("drag", "move pad / corner resizes"),
+    ("r-click", "delete pad"),
     ("q", "quit"),
 ]
 
@@ -420,6 +448,8 @@ PANEL_OPACITY = 0.78  # how much navy covers the video behind a panel (0-1)
 GESTURE_PANEL_W = 340  # widths in pixels
 KEYS_PANEL_W = 320
 ROW_H = 22             # height of one text row in pixels
+KEYS_PANEL_H = 45 + ROW_H * (len(KEY_HELP) - 1) + 12
+ADD_BUTTON = (10, 10 + KEYS_PANEL_H + 8, 150, 10 + KEYS_PANEL_H + 40)  # x0, y0, x1, y1 of "+ ADD PAD"
 
 
 def put_fitted(frame, text, org, scale, color, max_w):
@@ -430,15 +460,15 @@ def put_fitted(frame, text, org, scale, color, max_w):
     cv2.putText(frame, text, org, FONT, scale, color, 1, cv2.LINE_AA)
 
 
-def draw_panel(frame, x0, y0, pw, ph, title=None):
+def draw_panel(frame, x0, y0, pw, ph, title=None, opacity=PANEL_OPACITY):
     """Dark see-through box with a thin outline and an optional small title
-    with a divider line under it."""
+    with a divider line under it. opacity 1 makes it solid."""
     h, w = frame.shape[:2]
     x0, y0 = max(0, x0), max(0, y0)
     x1, y1 = min(w, x0 + pw), min(h, y0 + ph)
     roi = frame[y0:y1, x0:x1]
     # Tint the video behind the panel navy, so text reads on any background
-    roi[:] = (roi * (1 - PANEL_OPACITY) + np.array(NAVY) * PANEL_OPACITY).astype(roi.dtype)
+    roi[:] = (roi * (1 - opacity) + np.array(NAVY) * opacity).astype(roi.dtype)
     cv2.rectangle(frame, (x0, y0), (x1 - 1, y1 - 1), NAVY_LINE, 1)
     if title:
         cv2.putText(frame, title, (x0 + 12, y0 + 18), FONT, 0.4, ORANGE, 1, cv2.LINE_AA)
@@ -455,10 +485,11 @@ def draw_bar(frame, x, y, value, color, segments=10):
     return segments * (seg_w + gap) - gap
 
 
-def draw_hud(frame, hands, solo, frozen, solo_left=0, message=None):
+def draw_hud(frame, values, solo, frozen, solo_left=0, message=None):
     """Top-right panel: a status line, then one row per hand with segmented
     bars for pinch and twist and a fist indicator.
 
+    values is each hand's MIDI values, {side: {"pinch": 0-127, ...}}.
     solo is the soloed (side, gesture) or None; solo_left is seconds until it ends.
     message, if given, replaces the status line (used for calibration).
     """
@@ -486,7 +517,7 @@ def draw_hud(frame, hands, solo, frozen, solo_left=0, message=None):
     for side in ("Left", "Right"):
         y += ROW_H
         hand_color = HAND_COLORS[side]
-        vals = hands[side].midi_values()
+        vals = values[side]
         cv2.putText(frame, side[0], (tx, y), FONT, 0.5, hand_color, 2, cv2.LINE_AA)
         x = tx + 22
         for ctrl in ("pinch", "twist"):
@@ -504,7 +535,7 @@ def draw_hud(frame, hands, solo, frozen, solo_left=0, message=None):
 def draw_keys(frame):
     """Top-left panel: each key drawn as a small keycap, with what it does."""
     x0, y0 = 10, 10
-    draw_panel(frame, x0, y0, KEYS_PANEL_W, 45 + ROW_H * (len(KEY_HELP) - 1) + 12, "CONTROLS")
+    draw_panel(frame, x0, y0, KEYS_PANEL_W, KEYS_PANEL_H, "CONTROLS")
     tx = x0 + 12
     y = y0 + 45
     for key, action in KEY_HELP:
@@ -619,17 +650,329 @@ def draw_sketch_hand(frame, pts, color, fist_closed):
     cv2.circle(frame, (cx + 2, cy - 1), r + 2, soft, 1, cv2.LINE_AA)
 
 
+# --- Note pads ---------------------------------------------------------------------
+# Red boxes you place with the mouse. Poking one with either index fingertip
+# sends a note-on (velocity PAD_VELOCITY); taking it out sends the note-off.
+NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+
+
+def note_name(note):
+    """MIDI note number as Ableton names it, e.g. 36 -> "C1"."""
+    return f"{NOTE_NAMES[note % 12]}{note // 12 - 2}"
+
+
+class Pad:
+    """One note pad: a box on screen and the note it plays.
+
+    Its position and size are fractions of the frame (0-1), so the layout
+    stays put if the camera resolution changes.
+    """
+
+    def __init__(self, x, y, w, h, note):
+        self.x, self.y, self.w, self.h = x, y, w, h  # top-left corner and size
+        self.note = note              # MIDI note number it plays
+        self.holders = set()          # sides whose fingertip is in the pad right now
+        self.sounding = False         # True between its note-on and note-off
+        self.hit_side = None          # hand that hit it last, for its colour
+        self.last_hit = float("-inf") # time of the last hit, for the cooldown
+
+    def rect(self, w, h, grow=0.0):
+        """The pad in pixels as (x0, y0, x1, y1), grown on every side by grow
+        times its smaller side (a negative grow shrinks it)."""
+        x0, y0, x1, y1 = self.x * w, self.y * h, (self.x + self.w) * w, (self.y + self.h) * h
+        m = grow * min(x1 - x0, y1 - y0)
+        return x0 - m, y0 - m, x1 + m, y1 + m
+
+    def contains(self, p, w, h, grow=0.0):
+        """Is point p (pixels) inside the pad, grown or shrunk by grow?"""
+        x0, y0, x1, y1 = self.rect(w, h, grow)
+        return x0 <= p[0] <= x1 and y0 <= p[1] <= y1
+
+    def crossed(self, p, q, w, h):
+        """Did the straight path from p to q pass clearly inside the pad?
+        Catches a fast poke that jumps right over the pad between two frames."""
+        steps = max(1, math.ceil(math.hypot(q[0] - p[0], q[1] - p[1]) / 5))  # a check every 5 px
+        return any(self.contains((p[0] + (q[0] - p[0]) * i / steps,
+                                  p[1] + (q[1] - p[1]) * i / steps), w, h, -PAD_EDGE)
+                   for i in range(steps + 1))
+
+    def note_on(self, port, velocity, side, t):
+        """Play the pad's note. If it's already sounding (the other hand is in
+        it), end that note first so the new hit plays again."""
+        if self.sounding:
+            self.note_off(port)
+        port.send(mido.Message("note_on", channel=MIDI_CHANNEL, note=self.note, velocity=velocity))
+        self.sounding, self.hit_side, self.last_hit = True, side, t
+
+    def note_off(self, port):
+        """End the pad's note."""
+        port.send(mido.Message("note_off", channel=MIDI_CHANNEL, note=self.note, velocity=0))
+        self.sounding = False
+
+
+def load_pads():
+    """Pads saved in PADS_FILE, or none if there's no file yet."""
+    try:
+        saved = json.loads(PADS_FILE.read_text())
+    except (OSError, ValueError):
+        return []
+    pads = []
+    for p in saved if isinstance(saved, list) else []:
+        try:
+            pads.append(Pad(float(p["x"]), float(p["y"]), float(p["w"]), float(p["h"]),
+                            int(p["note"]) & 127))
+        except (KeyError, TypeError, ValueError):
+            continue  # skip a broken entry, e.g. from hand-editing the file
+    return pads
+
+
+def save_pads(pads):
+    """Write the pad layout to PADS_FILE."""
+    data = [{"x": round(p.x, 4), "y": round(p.y, 4), "w": round(p.w, 4), "h": round(p.h, 4),
+             "note": p.note} for p in pads]
+    try:
+        PADS_FILE.write_text(json.dumps(data, indent=2))
+    except OSError as e:
+        print(f"Couldn't save the pads: {e}")
+
+
+def play_pads(pads, tips, prev_tips, t, w, h, port):
+    """Hit and release the pads with this frame's index fingertips.
+
+    tips is {side: (x, y)} in pixels for each visible hand, and prev_tips the
+    same from the last frame (to catch a poke that skips over a pad).
+    """
+    for pad in pads:
+        for side in ("Left", "Right"):
+            tip = tips.get(side)
+            prev = prev_tips.get(side)
+            was_in = side in pad.holders
+            if tip is None:        # hand out of view: let go
+                now_in = False
+            elif was_in:           # already in: stays in until clearly outside
+                now_in = pad.contains(tip, w, h, PAD_EDGE)
+            else:                  # coming in: clearly inside, or passed right through it
+                now_in = (pad.contains(tip, w, h, -PAD_EDGE)
+                          or (prev is not None and pad.crossed(prev, tip, w, h)))
+
+            if now_in and not was_in:
+                pad.holders.add(side)
+                if t - pad.last_hit >= PAD_COOLDOWN:
+                    pad.note_on(port, PAD_VELOCITY, side, t)
+            elif was_in and not now_in:
+                pad.holders.discard(side)
+
+        # Note-off once no fingertip is left in the pad. A poke that passed
+        # right through is released here on the next frame, since by then
+        # the fingertip is clearly outside.
+        if pad.sounding and not pad.holders:
+            pad.note_off(port)
+
+
+def silence_pads(pads, port):
+    """End every sounding note and forget which fingertips were in the pads
+    (used while MIDI is paused, mapping or calibrating, and on quit)."""
+    for pad in pads:
+        if pad.sounding:
+            pad.note_off(port)
+        pad.holders.clear()
+
+
+class PadEditor:
+    """Mouse editing of the pads: click "+ ADD PAD" for a new one, drag a pad to
+    move it, drag its bottom-right corner to resize it, right-click to delete it.
+    Every change is saved straight away.
+
+    The window thread calls press / motion / release with mouse positions in
+    frame pixels. The MIDI thread plays the pads at the same time, so every
+    change is made holding lock.
+    """
+
+    def __init__(self, pads, port, lock):
+        self.pads = pads
+        self.port = port      # to end a deleted pad's note
+        self.lock = lock      # shared with the MIDI thread
+        self.size = (1, 1)    # frame width and height in pixels, set every frame
+        self.drag = None      # while dragging: (pad, "move" or "resize", grab offset x, y)
+        self.picking = False  # True while the note picker is open
+        self.mouse = (0, 0)   # last mouse position, for the picker's highlight
+        self.changed = False  # True = the window needs redrawing
+
+    def pad_at(self, x, y):
+        """The topmost pad under the mouse and which part: "corner" or "body"."""
+        w, h = self.size
+        for pad in reversed(self.pads):  # drawn last = on top
+            x0, y0, x1, y1 = pad.rect(w, h)
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                return pad, "corner" if x >= x1 - HANDLE_PX and y >= y1 - HANDLE_PX else "body"
+        return None, None
+
+    def add(self, note):
+        """New square pad near the middle, playing note."""
+        w, h = self.size
+        ph = PAD_SIZE
+        pw = PAD_SIZE * h / w                    # same number of pixels as the height
+        nudge = 0.03 * (len(self.pads) % 6)      # step new pads apart so they don't stack exactly
+        self.pads.append(Pad(0.5 - pw / 2 + nudge, 0.5 - ph / 2 + nudge, pw, ph, note))
+        save_pads(self.pads)
+
+    def press(self, x, y, button):
+        """A mouse button went down at (x, y). button: 1 = left, 3 = right."""
+        with self.lock:
+            self.changed = True
+            if self.picking:  # the note picker is open: pick a note, or close it
+                panel, cells = note_picker_layout(*self.size)
+                px0, py0, px1, py1 = panel
+                inside = px0 <= x <= px1 and py0 <= y <= py1
+                if button == 1 and inside:
+                    for note, (cx0, cy0, cx1, cy1) in cells:
+                        if cx0 <= x <= cx1 and cy0 <= y <= cy1:
+                            self.add(note)
+                            self.picking = False
+                    return    # a click between notes does nothing
+                self.picking = False  # a click outside the picker (or a right-click) closes it
+                return
+            if button == 1:
+                bx0, by0, bx1, by1 = ADD_BUTTON
+                if bx0 <= x <= bx1 and by0 <= y <= by1:
+                    self.picking = True  # choose the note first; the pad is made on click
+                    return
+                pad, part = self.pad_at(x, y)
+                if pad:
+                    self.pads.remove(pad)    # bring it to the top while it's moved
+                    self.pads.append(pad)
+                    x0, y0, x1, y1 = pad.rect(*self.size)
+                    if part == "corner":     # remember where in the corner it was grabbed
+                        self.drag = (pad, "resize", x1 - x, y1 - y)
+                    else:                    # remember where in the pad it was grabbed
+                        self.drag = (pad, "move", x - x0, y - y0)
+            elif button == 3:
+                pad, _ = self.pad_at(x, y)
+                if pad:
+                    if pad.sounding:
+                        pad.note_off(self.port)  # don't leave its note stuck on
+                    self.pads.remove(pad)
+                    save_pads(self.pads)
+
+    def motion(self, x, y):
+        """The mouse moved to (x, y): move or resize the pad being dragged, or
+        move the note picker's highlight."""
+        self.mouse = (x, y)
+        if self.picking:
+            self.changed = True
+        if not self.drag:
+            return
+        with self.lock:
+            w, h = self.size
+            pad, mode, ox, oy = self.drag
+            if mode == "move":           # keep the whole pad on screen
+                pad.x = min(max(0.0, (x - ox) / w), 1 - pad.w)
+                pad.y = min(max(0.0, (y - oy) / h), 1 - pad.h)
+            else:                        # the corner follows the mouse, within limits
+                pad.w = min(max(PAD_MIN_SIZE * h / w, (x + ox) / w - pad.x), 1 - pad.x)
+                pad.h = min(max(PAD_MIN_SIZE, (y + oy) / h - pad.y), 1 - pad.y)
+            self.changed = True
+
+    def release(self):
+        """The left button came up: finish the drag and save."""
+        if self.drag:
+            with self.lock:
+                self.drag = None
+                save_pads(self.pads)
+
+
+def draw_pads(frame, pads):
+    """Each pad as a see-through red box with its note name and a resize corner.
+    While it's sounding it fills with the colour of the hand that hit it,
+    brighter for a harder hit."""
+    h, w = frame.shape[:2]
+    for pad in pads:
+        x0, y0, x1, y1 = (int(v) for v in pad.rect(w, h))
+        x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        if pad.sounding:
+            fill, opacity = HAND_COLORS[pad.hit_side], 0.6
+        else:
+            fill, opacity = RED, 0.15
+        roi = frame[y0:y1, x0:x1]
+        roi[:] = (roi * (1 - opacity) + np.array(fill) * opacity).astype(roi.dtype)
+        cv2.rectangle(frame, (x0, y0), (x1 - 1, y1 - 1), RED, 2, cv2.LINE_AA)
+
+        cv2.putText(frame, note_name(pad.note), (x0 + 8, y0 + 20), FONT, 0.5, TEXT, 1, cv2.LINE_AA)
+
+        # Resize corner: a small filled triangle
+        corner = np.array([(x1 - 1, y1 - 1 - HANDLE_PX), (x1 - 1, y1 - 1),
+                           (x1 - 1 - HANDLE_PX, y1 - 1)], np.int32)
+        cv2.fillConvexPoly(frame, corner, RED, cv2.LINE_AA)
+
+
+PICKER_CELL_W, PICKER_CELL_H, PICKER_GAP = 56, 36, 4  # note picker cell size and spacing, pixels
+PICKER_LABEL_W = 34   # room on the left of each row for its octave number
+
+
+def note_picker_layout(w, h):
+    """Where the note picker sits in a w x h frame: (panel rect, [(note, cell rect), ...]).
+    One row per octave, C to B like a keyboard, from NOTE_PICKER_LOW to NOTE_PICKER_HIGH.
+    Used for both drawing and clicking, so they always agree."""
+    first_octave, last_octave = NOTE_PICKER_LOW // 12, NOTE_PICKER_HIGH // 12
+    rows = last_octave - first_octave + 1
+    pw = 12 + PICKER_LABEL_W + 12 * (PICKER_CELL_W + PICKER_GAP) + 8
+    ph = 45 + rows * (PICKER_CELL_H + PICKER_GAP) + 8
+    x0, y0 = (w - pw) // 2, (h - ph) // 2
+    cells = []
+    for note in range(NOTE_PICKER_LOW, NOTE_PICKER_HIGH + 1):
+        row, col = note // 12 - first_octave, note % 12
+        cx = x0 + 12 + PICKER_LABEL_W + col * (PICKER_CELL_W + PICKER_GAP)
+        cy = y0 + 45 + row * (PICKER_CELL_H + PICKER_GAP)
+        cells.append((note, (cx, cy, cx + PICKER_CELL_W, cy + PICKER_CELL_H)))
+    return (x0, y0, x0 + pw, y0 + ph), cells
+
+
+def draw_note_picker(frame, used, mouse):
+    """The note picker: a panel of note cells. Sharps are darker, like black keys;
+    notes already on a pad get a small red dot; the cell under the mouse is lit."""
+    h, w = frame.shape[:2]
+    (x0, y0, x1, y1), cells = note_picker_layout(w, h)
+    draw_panel(frame, x0, y0, x1 - x0, y1 - y0, "PICK A NOTE FOR THE NEW PAD   //   ESC TO CANCEL",
+               opacity=1.0)  # solid, so pads behind it don't show through
+    mx, my = mouse
+    for note, (cx0, cy0, cx1, cy1) in cells:
+        sharp = "#" in NOTE_NAMES[note % 12]
+        if note % 12 == 0:  # octave number at the start of each row
+            cv2.putText(frame, str(note // 12 - 2), (x0 + 16, cy0 + 24), FONT, 0.5, TEXT_DIM, 1, cv2.LINE_AA)
+        hover = cx0 <= mx <= cx1 and cy0 <= my <= cy1
+        if hover:
+            cv2.rectangle(frame, (cx0, cy0), (cx1, cy1), RED, -1)
+        elif sharp:
+            cv2.rectangle(frame, (cx0, cy0), (cx1, cy1), NAVY_UNLIT, -1)
+        cv2.rectangle(frame, (cx0, cy0), (cx1, cy1), RED if hover else NAVY_LINE, 1)
+        label = note_name(note)
+        tw = cv2.getTextSize(label, FONT, 0.45, 1)[0][0]
+        color = TEXT if hover or not sharp else TEXT_DIM
+        cv2.putText(frame, label, (cx0 + (PICKER_CELL_W - tw) // 2, cy0 + 23), FONT, 0.45, color, 1, cv2.LINE_AA)
+        if note in used:
+            cv2.circle(frame, (cx1 - 7, cy0 + 7), 3, TEXT if hover else RED, -1, cv2.LINE_AA)
+
+
+def draw_add_button(frame):
+    """The "+ ADD PAD" button under the keys panel."""
+    x0, y0, x1, y1 = ADD_BUTTON
+    draw_panel(frame, x0, y0, x1 - x0, y1 - y0)
+    cv2.putText(frame, "+ ADD PAD", (x0 + 14, y0 + 21), FONT, 0.5, RED, 1, cv2.LINE_AA)
+
+
 # --- Latency timing ----------------------------------------------------------------
-def stage_times(t0, t1, t2, t3, t4, t5):
-    """This frame's time per stage in ms, from the time.perf_counter() marks in main()."""
+def stage_times(t0, t1, t2, t3, t4):
+    """This frame's time per stage in ms, from the time.perf_counter() marks in
+    run_pipeline(). Drawing isn't here: it happens in the window thread."""
     return {
         "camera":     (t1 - t0) * 1000,  # waiting for the camera frame
         "detect":     (t2 - t1) * 1000,  # MediaPipe hand detection
         "gesture":    (t3 - t2) * 1000,  # gesture maths
-        "midi":       (t4 - t3) * 1000,  # sending MIDI
-        "draw":       (t5 - t4) * 1000,  # drawing the hands + panels, showing the window
+        "midi":       (t4 - t3) * 1000,  # sending MIDI (gestures and pads)
         "processing": (t4 - t1) * 1000,  # frame received -> MIDI sent
-        "loop":       (t5 - t0) * 1000,  # whole frame, start to end
+        "loop":       (t4 - t0) * 1000,  # whole frame, start to end
     }
 
 
@@ -639,7 +982,7 @@ def stage_times(t0, t1, t2, t3, t4, t5):
 # latency_logs/summary.md, a table of every run (open it with Markdown preview).
 LOG_DIR = Path("latency_logs")
 WARMUP_FRAMES = 30  # skip the first ~1 s (model and camera settling) in the statistics
-TIME_KEYS = ["camera", "detect", "gesture", "midi", "draw", "processing", "loop"]
+TIME_KEYS = ["camera", "detect", "gesture", "midi", "processing", "loop"]
 SUMMARY_COLUMNS = [
     "run", "duration_s", "frames", "fps",
     "processing_median_ms", "processing_p95_ms", "processing_max_ms",
@@ -692,7 +1035,8 @@ def save_latency_log(rows, run_name):
         "processing_0_hands_ms": med_hands(0),
         "processing_1_hand_ms": med_hands(1),
         "processing_2_hands_ms": med_hands(2),
-        **{f"{k}_median_ms": med(k) for k in ["camera", "detect", "gesture", "midi", "draw", "loop"]},
+        **{f"{k}_median_ms": med(k) for k in ["camera", "detect", "gesture", "midi", "loop"]},
+        "draw_median_ms": "",  # drawing now runs in its own thread, off the MIDI path
     }
 
     # 3. Add it to summary.csv (one row per run)
@@ -735,6 +1079,188 @@ def save_latency_log(rows, run_name):
 
 
 
+# --- Two threads ---------------------------------------------------------------------
+# The program runs as two threads, so the window can never slow the MIDI down:
+#   MIDI thread (run_pipeline): camera -> hands -> gestures -> MIDI, as fast as frames arrive.
+#   Window thread (main):        mouse, keys and drawing, in a pygame window.
+# The window is pygame rather than OpenCV's own (cv2.imshow) because on macOS
+# OpenCV handles only one mouse or key event per cv2.waitKey() call, ~11 ms each,
+# so while dragging a pad the trackpad's events queued up and the pad lagged.
+# pygame hands over every waiting event at once and shows a frame in ~3 ms.
+# Anything both threads use is only touched while holding Shared.lock.
+
+class Shared:
+    """State shared by the two threads. Hold lock while reading or changing it."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.stop = threading.Event()  # set when either thread wants to quit
+        self.frozen = False      # True = send no MIDI at all
+        self.solo = None         # soloed (side, gesture), or None when everything sends
+        self.solo_until = 0.0    # time when the solo switches itself off
+        self.calib = None        # while calibrating: {"step": index into CALIBRATION_STEPS, "until": end time, "samples": ...}
+        self.notice = None       # short message shown in the panel after calibrating
+        self.notice_until = 0.0  # time when that message disappears
+        self.last_sent = {}      # CC number -> last value sent, so only changes are sent
+        self.view = None         # newest frame and what was found in it, for drawing
+
+
+def run_pipeline(cap, landmarker, port, hands, pads, editor, sh, log_rows):
+    """The MIDI thread: camera -> hands -> gestures -> MIDI for every frame.
+
+    It never draws or waits for the window. Each frame it hands the window
+    thread a "view" to draw: the frame, the hand points and the MIDI values.
+    """
+    start = time.time()
+    last_ts = -1        # last timestamp given to MediaPipe (ms)
+    prev_tips = {}      # side -> last frame's index fingertip (x, y), for the pads
+    run_start = time.perf_counter()
+    try:
+        while not sh.stop.is_set():
+            t0 = time.perf_counter()  # start of this frame
+
+            # 1. Grab a frame and mirror it so the window behaves like a mirror
+            ok, frame = cap.read()
+            if not ok:
+                break
+            frame = cv2.flip(frame, 1)
+            h, w = frame.shape[:2]
+            t1 = time.perf_counter()  # frame received
+
+            # 2. Find the hands. MediaPipe wants RGB (OpenCV gives BGR) and a
+            #    timestamp in ms that always goes up, even for two frames in the same ms
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+            ts = max(int((time.time() - start) * 1000), last_ts + 1)
+            last_ts = ts
+            result = landmarker.detect_for_video(mp_image, ts)
+            t2 = time.perf_counter()  # hands found
+
+            with sh.lock:
+                editor.size = (w, h)
+
+                # 3. Measure each hand, keeping its points for drawing and its
+                #    index fingertip for the pads
+                seen = set()
+                hand_pts = {}  # side -> 21 landmarks in pixels
+                tips = {}      # side -> index fingertip (x, y) in pixels
+                for side, lm in assign_sides(result):
+                    if side in seen:
+                        continue
+                    seen.add(side)
+                    hands[side].update(lm, w, h, t1)  # t1 = when this frame arrived
+                    pts = [(p.x * w, p.y * h) for p in lm]
+                    hand_pts[side] = pts
+                    tips[side] = pts[8]
+
+                # 4. Hands not seen this frame keep their values but release the fist
+                for side, state in hands.items():
+                    if side not in seen:
+                        state.lost()
+
+                # End the solo once its time is up
+                if sh.solo and time.time() >= sh.solo_until:
+                    sh.solo = None
+
+                # Calibration (key c): a get-ready countdown, then record each visible
+                # hand's openness with hands open, then as fists. The first part of the
+                # open and fist steps isn't recorded, so you have time to change pose.
+                calib = sh.calib
+                if calib:
+                    now = time.time()
+                    step = CALIBRATION_STEPS[calib["step"]][0]
+                    if step != "ready" and now >= calib["until"] - CALIBRATION_SECONDS + CALIBRATION_SETTLE:
+                        for side in seen:
+                            calib["samples"][side][step].append(hands[side].openness)
+                    if now >= calib["until"]:
+                        if calib["step"] < len(CALIBRATION_STEPS) - 1:  # go to the next step
+                            calib["step"] += 1
+                            calib["until"] = now + CALIBRATION_SECONDS
+                        else:
+                            sh.notice = finish_calibration(hands, calib["samples"])
+                            sh.notice_until = now + 4
+                            print(sh.notice)
+                            sh.calib = None
+
+                t3 = time.perf_counter()  # gestures measured
+
+                # 5. Send MIDI: while soloed, send only the soloed gesture, and only
+                #    send values that changed. Nothing is sent while calibrating, so
+                #    opening and closing your hands doesn't flip your effects.
+                if not sh.frozen and not sh.calib:
+                    for side, state in hands.items():
+                        for ctrl, value in state.midi_values().items():
+                            if sh.solo and sh.solo != (side, ctrl):
+                                continue
+                            cc = CCS[side][ctrl]
+                            if sh.last_sent.get(cc) != value:
+                                port.send(mido.Message("control_change", channel=MIDI_CHANNEL,
+                                                       control=cc, value=value))
+                                sh.last_sent[cc] = value
+
+                # Pads: notes from the index fingertips. Silent while paused,
+                # calibrating or mapping, so Ableton's MIDI Map can't grab a note
+                if not sh.frozen and not sh.calib and not sh.solo:
+                    play_pads(pads, tips, prev_tips, t1, w, h, port)
+                else:
+                    silence_pads(pads, port)
+                prev_tips = tips
+
+                t4 = time.perf_counter()  # MIDI sent
+
+                # 6. Hand this frame to the window thread to draw
+                sh.view = {"frame": frame, "hand_pts": hand_pts,
+                           "values": {side: s.midi_values() for side, s in hands.items()}}
+
+            log_rows.append({"frame": len(log_rows), "time_s": t4 - run_start,
+                             "hands": len(seen), **stage_times(t0, t1, t2, t3, t4)})
+    finally:
+        sh.stop.set()  # if this thread stops (camera lost, an error), the window closes too
+
+
+def draw_window(view, pads, picker, solo, frozen, solo_left, calib, message):
+    """Draw one picture for the window: the pads, the sketch hands over them,
+    then the panels, any calibration prompt and the note picker if it's open
+    (picker = (notes already used, mouse position), or None). Draws on a copy
+    of the frame, so the same frame can be redrawn while a pad is dragged."""
+    frame = view["frame"].copy()
+    draw_pads(frame, pads)
+    for side, pts in view["hand_pts"].items():
+        draw_sketch_hand(frame, pts, HAND_COLORS[side], view["values"][side]["fist"] == 0)
+    if calib:
+        step, until = calib
+        secs = math.ceil(max(0.0, until - time.time()))
+        draw_prompt(frame, f"{CALIBRATION_STEPS[step][1]}  {secs}")
+    draw_keys(frame)
+    draw_add_button(frame)
+    draw_hud(frame, view["values"], solo, frozen, solo_left, message)
+    if picker:
+        draw_note_picker(frame, *picker)
+    return frame
+
+
+def handle_key(key, sh, hands, port):
+    """React to a key press (q is handled in main). key is the key's character code."""
+    with sh.lock:
+        if key == ord(" "):
+            sh.frozen = not sh.frozen
+        elif key == ord("0"):
+            sh.solo = None
+        elif key == ord("c") and not sh.calib:
+            sh.calib = {"step": 0, "until": time.time() + CALIBRATION_SECONDS,
+                        "samples": {side: {"open": [], "fist": []} for side in hands}}
+        elif key in LEARN_KEYS:
+            sh.solo = LEARN_KEYS[key]
+            sh.solo_until = time.time() + SOLO_SECONDS
+            # Send it once right away so Ableton's MIDI Map has something to pick up
+            side, ctrl = sh.solo
+            cc = CCS[side][ctrl]
+            value = hands[side].midi_values()[ctrl]
+            port.send(mido.Message("control_change", channel=MIDI_CHANNEL,
+                                   control=cc, value=value))
+            sh.last_sent[cc] = value
+
+
 def main():
     # Connect to MIDI first, so a missing IAC Driver stops us before the camera turns on
     port = open_midi_port()
@@ -754,153 +1280,91 @@ def main():
     if not cap.isOpened():
         raise SystemExit("Couldn't open the webcam. Check camera permissions.")
 
+    sh = Shared()
     calibration = load_calibration()  # your saved fist calibration, or defaults
     hands = {side: HandState(calibration[side]) for side in ("Left", "Right")}
-    calib = None        # while calibrating: {"step": index into CALIBRATION_STEPS, "until": end time, "samples": ...}
-    notice = None       # short message shown in the panel after calibrating
-    notice_until = 0.0  # time when that message disappears
-    last_sent = {}      # CC number -> last value sent, so only changes are sent
-    solo = None         # soloed (side, gesture), or None when everything sends
-    solo_until = 0.0    # time when the solo switches itself off
-    frozen = False      # True = send no MIDI at all
-    start = time.time()
-    last_ts = -1        # last timestamp given to MediaPipe (ms)
+    pads = load_pads()
+    editor = PadEditor(pads, port, sh.lock)
     log_rows = []       # every frame's stage times, saved to CSV when the program closes
     run_name = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    run_start = time.perf_counter()
 
+    # The window is opened when the first frame arrives, since its size depends on the camera
+    pygame.init()
+    pygame.display.set_caption("Hand MIDI")
+    screen = None       # the pygame window
+    scale = 1.0         # window pixels per frame pixel (the window is shrunk to fit the screen)
+
+    # Start the MIDI thread. daemon=True: it can't keep the program alive on its own
+    worker = threading.Thread(target=run_pipeline, daemon=True,
+                              args=(cap, landmarker, port, hands, pads, editor, sh, log_rows))
+    worker.start()
+
+    drawn = None        # the view last drawn, so each frame is drawn once
+    redraw = False      # True = draw again even without a new frame (after a key press)
     try:
-        while True:
-            t0 = time.perf_counter()  # start of this frame
-
-            # 1. Grab a frame and mirror it so the window behaves like a mirror
-            ok, frame = cap.read()
-            if not ok:
-                break
-
-            frame = cv2.flip(frame, 1)
-            h, w = frame.shape[:2]
-
-            t1 = time.perf_counter()  # frame received
-
-            # 2. Find the hands. MediaPipe wants RGB (OpenCV gives BGR) and a
-            #    timestamp in ms that always goes up, even for two frames in the same ms
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-            ts = max(int((time.time() - start) * 1000), last_ts + 1)
-            last_ts = ts
-            result = landmarker.detect_for_video(mp_image, ts)
-            t2 = time.perf_counter()  # hands found
-
-            # 3. Measure each hand. Its landmarks are kept for drawing in step 6,
-            #    after the MIDI is sent, so drawing never delays the MIDI.
-            seen = set()
-            hand_pts = {}  # side -> 21 landmarks in pixels, for drawing
-            for side, lm in assign_sides(result):
-                if side in seen:
-                    continue
-                seen.add(side)
-
-                hands[side].update(lm, w, h, t1)  # t1 = when this frame arrived
-                hand_pts[side] = [(p.x * w, p.y * h) for p in lm]
-
-            # 4. Hands not seen this frame keep their values but release the fist
-            for side, state in hands.items():
-                if side not in seen:
-                    state.lost()
-
-            # End the solo once its time is up
-            if solo and time.time() >= solo_until:
-                solo = None
-
-            # Calibration (key c): a get-ready countdown, then record each visible
-            # hand's openness with hands open, then as fists. The first part of the
-            # open and fist steps isn't recorded, so you have time to change pose.
-            if calib:
-                now = time.time()
-                step = CALIBRATION_STEPS[calib["step"]][0]
-                if step != "ready" and now >= calib["until"] - CALIBRATION_SECONDS + CALIBRATION_SETTLE:
-                    for side in seen:
-                        calib["samples"][side][step].append(hands[side].openness)
-                if now >= calib["until"]:
-                    if calib["step"] < len(CALIBRATION_STEPS) - 1:  # go to the next step
-                        calib["step"] += 1
-                        calib["until"] = now + CALIBRATION_SECONDS
+        while not sh.stop.is_set():
+            # 1. Mouse and keyboard: pygame hands over every event since last time.
+            #    Mouse positions are divided by scale to get frame pixels
+            quit_now = False
+            for event in pygame.event.get() if screen else []:
+                if event.type == pygame.QUIT:  # the window's close button
+                    quit_now = True
+                elif event.type == pygame.MOUSEBUTTONDOWN:
+                    editor.press(event.pos[0] / scale, event.pos[1] / scale, event.button)
+                elif event.type == pygame.MOUSEMOTION:
+                    editor.motion(event.pos[0] / scale, event.pos[1] / scale)
+                elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+                    editor.release()
+                elif event.type == pygame.KEYDOWN:
+                    redraw = True
+                    if event.key == pygame.K_q:
+                        quit_now = True
+                    elif event.key == pygame.K_ESCAPE:
+                        editor.picking = False  # close the note picker
                     else:
-                        notice = finish_calibration(hands, calib["samples"])
-                        notice_until = now + 4
-                        print(notice)
-                        calib = None
-
-            t3 = time.perf_counter()  # gestures measured
-
-            # 5. Send MIDI: while soloed, send only the soloed gesture, and only
-            #    send values that changed. Nothing is sent while calibrating, so
-            #    opening and closing your hands doesn't flip your effects.
-            if not frozen and not calib:
-                for side, state in hands.items():
-                    for ctrl, value in state.midi_values().items():
-                        if solo and solo != (side, ctrl):
-                            continue
-                        cc = CCS[side][ctrl]
-                        if last_sent.get(cc) != value:
-                            port.send(mido.Message("control_change", channel=MIDI_CHANNEL,
-                                                   control=cc, value=value))
-                            last_sent[cc] = value
-
-            t4 = time.perf_counter()  # MIDI sent
-
-            # 6. Draw each hand as a sketch (skeleton, joints, a dashed pinch line and
-            #    a knuckle ring, filled while it's a fist), then the panels and the
-            #    calibration prompt, and show the window
-            for side, pts in hand_pts.items():
-                draw_sketch_hand(frame, pts, HAND_COLORS[side], hands[side].fist_closed)
-            message = None
-            if calib:
-                secs = math.ceil(max(0.0, calib["until"] - time.time()))
-                draw_prompt(frame, f"{CALIBRATION_STEPS[calib['step']][1]}  {secs}")
-                message = "CALIBRATING fist (MIDI paused)"
-            elif time.time() < notice_until:
-                message = notice
-            draw_keys(frame)
-            draw_hud(frame, hands, solo, frozen, max(0.0, solo_until - time.time()), message)
-            cv2.imshow("Hand MIDI", frame)
-
-            # 7. Keyboard. waitKey also gives OpenCV time to redraw the window.
-            key = cv2.waitKey(1) & 0xFF
-            t5 = time.perf_counter()  # end of this frame
-            times = stage_times(t0, t1, t2, t3, t4, t5)
-            log_rows.append({"frame": len(log_rows), "time_s": t5 - run_start,
-                             "hands": len(seen), **times})
-
-            if key == ord("q"):
+                        handle_key(event.key, sh, hands, port)
+            if quit_now:
                 break
-            elif key == ord(" "):
-                frozen = not frozen
-            elif key == ord("0"):
-                solo = None
-            elif key == ord("c") and not calib:
-                calib = {"step": 0, "until": time.time() + CALIBRATION_SECONDS,
-                         "samples": {side: {"open": [], "fist": []} for side in hands}}
-                # Show the prompt on the frame already on screen, right now, instead of
-                # waiting ~70 ms for the next camera frame and hand detection
-                draw_prompt(frame, f"{CALIBRATION_STEPS[0][1]}  {CALIBRATION_SECONDS}")
-                cv2.imshow("Hand MIDI", frame)
-                cv2.waitKey(1)
-            elif key in LEARN_KEYS:
-                solo = LEARN_KEYS[key]
-                solo_until = time.time() + SOLO_SECONDS
-                # Send it once right away so Ableton's MIDI Map has something to pick up
-                side, ctrl = solo
-                cc = CCS[side][ctrl]
-                value = hands[side].midi_values()[ctrl]
-                port.send(mido.Message("control_change", channel=MIDI_CHANNEL,
-                                       control=cc, value=value))
-                last_sent[cc] = value
+
+            # 2. Take what's needed for drawing while holding the lock, then draw
+            #    without it, so the MIDI thread never waits for the drawing
+            with sh.lock:
+                view = sh.view
+                draw_now = view is not None and (view is not drawn or redraw or editor.changed)
+                if draw_now:
+                    editor.changed = False
+                    pads_now = [copy.copy(p) for p in pads]  # a snapshot of each pad
+                    picker = ({p.note for p in pads}, editor.mouse) if editor.picking else None
+                    now = time.time()
+                    calib = (sh.calib["step"], sh.calib["until"]) if sh.calib else None
+                    message = ("CALIBRATING fist (MIDI paused)" if calib
+                               else sh.notice if now < sh.notice_until else None)
+                    status = (sh.solo, sh.frozen, max(0.0, sh.solo_until - now), calib, message)
+            if not draw_now:
+                time.sleep(0.002)  # nothing new: rest briefly instead of spinning
+                continue
+
+            frame = draw_window(view, pads_now, picker, *status)
+            if screen is None:  # first frame: open a window that fits on the screen
+                fh, fw = frame.shape[:2]
+                desk_w, desk_h = pygame.display.get_desktop_sizes()[0]
+                scale = min(1.0, desk_w * 0.95 / fw, (desk_h - 100) / fh)
+                screen = pygame.display.set_mode((round(fw * scale), round(fh * scale)))
+            if scale != 1.0:
+                frame = cv2.resize(frame, screen.get_size(), interpolation=cv2.INTER_AREA)
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)  # pygame wants RGB
+            screen.blit(pygame.image.frombuffer(rgb.data, screen.get_size(), "RGB"), (0, 0))
+            pygame.display.flip()
+            drawn, redraw = view, False
     finally:
-        # Always turn the camera off and close everything, however the loop ended
+        # Stop the MIDI thread, then close everything, however the loop ended.
+        # End any pad notes first, so none are left stuck on in Ableton
+        sh.stop.set()
+        worker.join(timeout=2)
+        with sh.lock:
+            silence_pads(pads, port)
         cap.release()
-        cv2.destroyAllWindows()
+        pygame.quit()
         landmarker.close()
         port.close()
         # Save this run's latency log and update the summary table

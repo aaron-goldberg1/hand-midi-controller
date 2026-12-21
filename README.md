@@ -17,7 +17,8 @@ pip install -r requirements.txt
 ```
 
 1. **Audio MIDI Setup** → Window → Show MIDI Studio → IAC Driver → tick **Device is online**.
-2. **Ableton** → Settings → Link, Tempo & MIDI → turn on **Remote** for IAC Driver (Bus 1).
+2. **Ableton** → Settings → Link, Tempo & MIDI → for IAC Driver (Bus 1) turn on **Remote** (gestures) and **Track** (note pads).
+3. **For the note pads:** a MIDI track with a Drum Rack, *MIDI From* set to IAC Driver (Bus 1) and *Monitor* set to **In**.
 
 ## Usage
 
@@ -37,6 +38,17 @@ To map a gesture: press Cmd+M in Ableton, click a knob, press the gesture's map 
 | `q` | Quit |
 
 The window shows the keys in the top left and MIDI status with live gesture levels in the top right. Hands are drawn as a sketch: slate blue for the left, orange for the right.
+
+## Note pads
+
+Click **+ ADD PAD** in the window and pick the pad's note from C0 to C4. C1 is the first pad of a Drum Rack; notes already used by a pad are marked, and Esc cancels. A red pad then appears on screen: poke it with either index fingertip to play the note, and pull out to end it. Pads can launch clips too, if you map the notes to clips with Cmd+M.
+
+- **Mouse:** drag a pad to move it, drag its bottom-right corner to resize it, and right-click it to delete it. The layout is saved to `pads.json`.
+- **No double hits:** the fingertip has to go clearly inside to hit a pad and clearly outside to release it, so jitter at the edge can't retrigger it.
+- **Fast pokes:** a poke so fast that the fingertip jumps right over the pad between frames still counts, because the path between the two positions is checked.
+- **Silent when needed:** pads are silent while MIDI is paused, while calibrating and while mapping a gesture, and notes are ended on quit so none get stuck.
+
+Every hit plays at velocity 100. Tuning lives at the top of `hand_midi.py`: `PAD_VELOCITY`, `PAD_EDGE` and `PAD_COOLDOWN`.
 
 ## Smoothing
 
