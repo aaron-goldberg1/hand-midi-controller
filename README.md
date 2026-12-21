@@ -25,20 +25,22 @@ pip install -r requirements.txt
 python3 hand_midi.py
 ```
 
-To map a gesture: press Cmd+M in Ableton, click a knob, press the gesture's learn key, do the gesture, then press Cmd+M again.
+To map a gesture: press Cmd+M in Ableton, click a knob, press the gesture's map key, do the gesture, then press Cmd+M again. While mapping, only that gesture sends MIDI (it stops by itself after 10 seconds).
 
 | Key | Action |
 |---|---|
-| `3` / `4` / `5` | Solo left pinch / left fist / left twist for mapping |
-| `7` / `8` / `9` | Solo right pinch / right fist / right twist for mapping |
-| `0` | Un-solo |
+| `3` / `4` / `5` | Map left pinch / left fist / left twist |
+| `7` / `8` / `9` | Map right pinch / right fist / right twist |
+| `0` | Stop mapping |
 | `c` | Calibrate the fist: get your hands in view, hold them open, then make a fist (3 s each) |
-| `space` | Freeze MIDI output |
+| `space` | Pause MIDI output |
 | `q` | Quit |
+
+The window shows the keys in the top left and MIDI status with live gesture levels in the top right. Hands are drawn as a sketch: slate blue for the left, orange for the right.
 
 ## Smoothing
 
-Hand tracking jitters slightly from frame to frame, which makes the mapped knobs twitch, so the pinch value is smoothed before it is sent.
+Hand tracking jitters slightly from frame to frame, which makes the mapped knobs twitch, so the pinch and twist values are smoothed before they are sent.
 
 Initially I used a fixed smoothing value (an exponential moving average that kept 60% of the previous value each frame). This had two problems:
 
@@ -53,4 +55,4 @@ So I switched to a [One-Euro filter](https://gery.casiez.net/1euro/) (Casiez et 
 
 In a simulation at 15 fps, a fast pinch settled in about 4 frames instead of 6 with the old smoothing, with less jitter while the hand was still. The filter adds no measurable latency (about 0.06 ms per frame).
 
-Tuning lives at the top of `hand_midi.py`: `PINCH_MIN_CUTOFF` (lower = steadier when still) and `PINCH_BETA` (higher = less lag on fast moves).
+Tuning lives at the top of `hand_midi.py`: `PINCH_MIN_CUTOFF` / `TWIST_MIN_CUTOFF` (lower = steadier when still) and `PINCH_BETA` / `TWIST_BETA` (higher = less lag on fast moves).
