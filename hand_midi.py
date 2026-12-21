@@ -79,7 +79,8 @@ LEARN_KEYS = {
 }
 
 # --- Tuning ----------------------------------------------------------------------
-SMOOTHING = 0.6      # 0 = raw and twitchy, closer to 1 = smoother but laggier
+PINCH_MIN_CUTOFF = 1.0   # One-Euro smoothing when the hand is still: lower = steadier but laggier
+PINCH_BETA = 1.0         # how much fast movement cuts the smoothing: higher = less lag on quick pinches
 PINCH_MIN = 0.15     # thumb-index gap / hand size that counts as fully pinched (0)
 PINCH_MAX = 1.1      # ... and as fully open (127)
 FIST_HOLD_FRAMES = 3     # frames in a row a fist must be seen before it counts as closed
@@ -109,6 +110,67 @@ def rescale(v, lo, hi):
     """Map v from the range lo-hi onto 0-1 (lo -> 0, hi -> 1), clamped."""
     return clamp01((v - lo) / (hi - lo))
 
+def smoothing_alpha(cutoff, dt):
+    """Blend amount (0-1) for a low-pass filter with this cutoff (Hz), given dt seconds since the last frame."""
+    tau = 1/ (2 * math.pi * cutoff)
+    alpha = 1/ (1+tau/dt)
+    return alpha
+
+
+class OneEuroFilter:
+    """Smooths one value: very steady when it's still, quick to follow when it moves fast."""
+
+    def __init__(self, min_cutoff=1.0, beta=0.0, d_cutoff=1.0):
+        # Settings (fixed once the filter is made)
+        self.min_cutoff = min_cutoff  # cutoff in Hz when still: lower = steadier but laggier
+        self.beta = beta              # how much speed raises the cutoff: higher = less lag on fast moves
+        self.d_cutoff = d_cutoff      # cutoff for smoothing the speed estimate itself
+
+        # Memory (changes every frame)
+        self.x_prev = None   # last smoothed value; None = no reading yet
+        self.dx_prev = 0.0   # last smoothed speed (value change per second)
+        self.t_prev = None   # time of the last reading, from time.perf_counter()
+
+    def __call__(self, x, t):
+        """Take a raw reading x at time t (seconds) and return the smoothed value."""
+        # First reading: nothing to blend with yet, so pass it through and remember it
+        if self.t_prev is None:
+            self.x_prev = x
+            self.t_prev = t
+            return x
+
+        # 1. Real time since the last reading
+        dt = t - self.t_prev
+        if dt <= 0:              # same or earlier timestamp: can't measure speed, keep last output
+            return self.x_prev
+
+        # 2. Speed: how fast the value is changing (units per second)
+        dx = (x - self.x_prev) / dt
+
+        # 3. Smooth the speed so one noisy frame can't spike the cutoff
+        a_d = smoothing_alpha(self.d_cutoff, dt)
+        dx_smooth = a_d * dx + (1 - a_d) * self.dx_prev
+
+        # 4. Cutoff rises with speed: still -> min_cutoff (steady), fast -> higher (follows quickly)
+        cutoff = self.min_cutoff + self.beta * abs(dx_smooth)
+
+        # 5. Smooth the value with that cutoff (same blend as the old EMA, but alpha changes)
+        a = smoothing_alpha(cutoff, dt)
+        x_smooth = a * x + (1 - a) * self.x_prev
+
+        # Remember for next frame
+        self.x_prev = x_smooth
+        self.dx_prev = dx_smooth
+        self.t_prev = t
+        return x_smooth
+
+    def reset(self):
+        """Forget the past, so the next reading is used as-is (e.g. after the hand leaves view)."""
+        self.x_prev = None
+        self.dx_prev = 0.0
+        self.t_prev = None
+
+
 
 def open_midi_port():
     """Open the IAC Driver MIDI output, or stop with a message saying how to enable it."""
@@ -132,28 +194,26 @@ class HandState:
 
     def __init__(self):
         self.values = {"pinch": 0.0}  # 0-1; kept when the hand leaves view
-        self.smoothed = False    # False = no previous value yet, so use the next reading as-is
+        self.pinch_filter = OneEuroFilter(PINCH_MIN_CUTOFF, PINCH_BETA)  # smooths pinch jitter
         self.fist_closed = False  # debounced fist state; this is what gets sent
         self.fist_frames = 0      # fist frames seen in a row
         self.open_frames = 0      # open-hand frames seen in a row
 
-    def update(self, lm, w, h):
-        """Measure this frame's landmarks. Returns the raw (not debounced) fist reading."""
+    def update(self, lm, w, h, t):
+        """Measure this frame's landmarks (t = frame time in seconds).
+
+        Returns the raw (not debounced) fist reading.
+        """
         # Pinch: thumb-to-index gap divided by hand size (wrist to knuckle 9),
         # so it reads the same near or far from the camera. Distances are in
         # pixels because normalized x and y are fractions of different lengths.
         def dist(a, b):
             return math.hypot((lm[a].x - lm[b].x) * w, (lm[a].y - lm[b].y) * h)
         palm_size = dist(0, 9) or 1.0  # avoid dividing by zero
-        raw = {"pinch": rescale(dist(4, 8) / palm_size, PINCH_MIN, PINCH_MAX)}
+        raw_pinch = rescale(dist(4, 8) / palm_size, PINCH_MIN, PINCH_MAX)
 
-        # Smoothing: move part of the way toward each new reading so knobs don't jitter
-        for k, v in raw.items():
-            if self.smoothed:
-                self.values[k] = SMOOTHING * self.values[k] + (1 - SMOOTHING) * v
-            else:
-                self.values[k] = v
-        self.smoothed = True
+        # Smoothing: One-Euro filter, steady when the hand is still, quick when it moves
+        self.values["pinch"] = self.pinch_filter(raw_pinch, t)
 
         # Fist: closed only after FIST_HOLD_FRAMES fist frames in a row, open again
         # only after RELEASE_FRAMES open frames in a row, so one bad frame can't flip it
@@ -176,7 +236,7 @@ class HandState:
         Keeps the last pinch so its knob stays where it was, but releases the
         fist so an effect can't get stuck off.
         """
-        self.smoothed = False
+        self.pinch_filter.reset()  # start fresh when the hand comes back
         self.fist_closed = False
         self.fist_frames = 0
         self.open_frames = 0
@@ -512,7 +572,7 @@ def main():
                     continue
                 seen.add(side)
 
-                is_fist = hands[side].update(lm, w, h)
+                is_fist = hands[side].update(lm, w, h, t1)  # t1 = when this frame arrived
 
                 pts = [(int(p.x * w), int(p.y * h)) for p in lm]  # landmarks in pixels
                 color = HAND_COLORS[side]
