@@ -31,6 +31,7 @@ To map a gesture: press Cmd+M in Ableton, click a knob, press the gesture's lear
 | `3` / `4` | Solo left pinch / left fist for mapping |
 | `7` / `8` | Solo right pinch / right fist for mapping |
 | `0` | Un-solo |
+| `c` | Calibrate the fist: get your hands in view, hold them open, then make a fist (3 s each) |
 | `space` | Freeze MIDI output |
 | `q` | Quit |
 

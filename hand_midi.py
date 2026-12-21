@@ -6,7 +6,11 @@ into MIDI CC messages on channel 1, sent through the macOS IAC Driver:
 
                                     Left hand   Right hand
   Pinch (thumb tip <-> index tip)    CC 22       CC 25     0 = pinched, 127 = wide open
-  Fist  (all four fingers curled)    CC 26       CC 27     0 while closed, 127 while open
+  Fist  (fingers curled)             CC 26       CC 27     0 while closed, 127 while open
+
+The fist is judged against your own hand: press c to calibrate (get your hands
+in view, hold them open, then make a fist, 3 seconds each). It's saved to calibration.json.
+Once closed, lifting one finger keeps it closed; most fingers must open.
 
 In the window the left hand is drawn in blue and the right hand in orange.
 A panel in the top-right corner lists every active gesture with its CC number,
@@ -32,10 +36,12 @@ Keys (press them with the Hand MIDI window focused):
   3, 4   solo left pinch / left fist
   7, 8   solo right pinch / right fist
   0      un-solo now, so every gesture sends again
+  c      calibrate the fist (MIDI is paused while calibrating)
   space  freeze / unfreeze all MIDI output
   q      quit
 """
 import csv
+import json
 import math
 import statistics
 import time
@@ -87,18 +93,23 @@ FIST_HOLD_FRAMES = 3     # frames in a row a fist must be seen before it counts 
 RELEASE_FRAMES = 3       # frames in a row an open hand must be seen before it counts as open
 SOLO_SECONDS = 10        # a learn-key solo switches itself off after this long
 
+# Fist detection uses "openness": average fingertip-to-wrist distance / hand size.
+# Calibration (key c) records your own fist and open-hand openness, and the
+# thresholds below are fractions of the way between them (0 = your fist, 1 = your open hand).
+FIST_CLOSE_AT = 0.35     # a fist closes when openness drops below this ...
+FIST_OPEN_AT = 0.65      # ... and only opens again above this, so lifting one finger keeps it closed
+DEFAULT_CALIBRATION = {"fist": 0.9, "open": 1.8}  # typical hand, used until you calibrate
+CALIBRATION_FILE = Path("calibration.json")       # your saved calibration (not in git)
+CALIBRATION_STEPS = [    # (step, on-screen instruction), in order
+    ("ready", "Make sure your hands are in view"),
+    ("open",  "Open your hand(s)"),
+    ("fist",  "Make a fist"),
+]
+CALIBRATION_SECONDS = 3  # length of each calibration step
+CALIBRATION_SETTLE = 1.0 # seconds at the start of the open and fist steps to change pose (not recorded)
+
 # OpenCV colours are (Blue, Green, Red): left hand = blue, right hand = orange
 HAND_COLORS = {"Left": (255, 160, 0), "Right": (0, 140, 255)}
-
-
-def fingers_up(landmarks):
-    """Return [index, middle, ring, pinky] as True/False for "pointing up".
-
-    A finger is up if its tip is higher on screen than its middle joint (the
-    landmark two below the tip). Image y grows downward, so higher = smaller y.
-    Assumes the hand is roughly upright.
-    """
-    return [landmarks[tip].y < landmarks[tip - 2].y for tip in FINGER_TIPS]
 
 
 def clamp01(v):
@@ -189,12 +200,15 @@ def open_midi_port():
 class HandState:
     """What the program remembers about one hand between frames.
 
-    Holds the smoothed pinch value (0-1) and the debounced fist state.
+    Holds the smoothed pinch value (0-1), the debounced fist state and this
+    hand's fist calibration.
     """
 
-    def __init__(self):
+    def __init__(self, calibration):
         self.values = {"pinch": 0.0}  # 0-1; kept when the hand leaves view
         self.pinch_filter = OneEuroFilter(PINCH_MIN_CUTOFF, PINCH_BETA)  # smooths pinch jitter
+        self.calibration = calibration  # {"fist": openness of your fist, "open": of your open hand}
+        self.openness = None      # this frame's raw openness, recorded during calibration
         self.fist_closed = False  # debounced fist state; this is what gets sent
         self.fist_frames = 0      # fist frames seen in a row
         self.open_frames = 0      # open-hand frames seen in a row
@@ -215,9 +229,19 @@ class HandState:
         # Smoothing: One-Euro filter, steady when the hand is still, quick when it moves
         self.values["pinch"] = self.pinch_filter(raw_pinch, t)
 
-        # Fist: closed only after FIST_HOLD_FRAMES fist frames in a row, open again
+        # Openness: average fingertip-to-wrist distance over hand size. Curled
+        # fingers pull the tips in, so a fist reads low and an open hand high.
+        self.openness = sum(dist(0, tip) for tip in FINGER_TIPS) / (len(FINGER_TIPS) * palm_size)
+
+        # Where this sits between your calibrated fist (0) and open hand (1).
+        # Two thresholds: a closed fist needs most fingers out to open again,
+        # so lifting one finger doesn't count as open.
+        cal = self.calibration
+        frac = (self.openness - cal["fist"]) / (cal["open"] - cal["fist"])
+        is_fist = frac < (FIST_OPEN_AT if self.fist_closed else FIST_CLOSE_AT)
+
+        # Debounce: closed only after FIST_HOLD_FRAMES fist frames in a row, open again
         # only after RELEASE_FRAMES open frames in a row, so one bad frame can't flip it
-        is_fist = not any(fingers_up(lm))
         if is_fist:
             self.fist_frames += 1
             self.open_frames = 0
@@ -237,6 +261,7 @@ class HandState:
         fist so an effect can't get stuck off.
         """
         self.pinch_filter.reset()  # start fresh when the hand comes back
+        self.openness = None
         self.fist_closed = False
         self.fist_frames = 0
         self.open_frames = 0
@@ -268,6 +293,61 @@ def assign_sides(result):
     return out
 
 
+# --- Fist calibration ---------------------------------------------------------------
+def load_calibration():
+    """Each hand's {"fist": ..., "open": ...} openness from CALIBRATION_FILE,
+    or DEFAULT_CALIBRATION for a hand that hasn't been calibrated."""
+    cal = {side: dict(DEFAULT_CALIBRATION) for side in ("Left", "Right")}
+    try:
+        saved = json.loads(CALIBRATION_FILE.read_text())
+    except (OSError, ValueError):  # no file yet, or it's unreadable
+        return cal
+    for side in cal:
+        s = saved.get(side, {})
+        try:
+            fist, opened = float(s["fist"]), float(s["open"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if opened > fist:  # ignore nonsense, e.g. a hand-edited file
+            cal[side] = {"fist": fist, "open": opened}
+    return cal
+
+
+def save_calibration(hands):
+    """Write every hand's calibration to CALIBRATION_FILE."""
+    data = {side: state.calibration for side, state in hands.items()}
+    CALIBRATION_FILE.write_text(json.dumps(data, indent=2))
+
+
+def finish_calibration(hands, samples):
+    """Turn the recorded openness samples into each hand's new calibration.
+
+    samples is {side: {"open": [...], "fist": [...]}}. A hand is only updated if it
+    was seen in both steps and its fist clearly reads lower than its open hand.
+    Returns a short message saying what happened.
+    """
+    done, failed = [], []
+    for side, s in samples.items():
+        if len(s["open"]) < 5 or len(s["fist"]) < 5:
+            continue  # this hand wasn't in view long enough; keep its old calibration
+        opened, fist = statistics.median(s["open"]), statistics.median(s["fist"])
+        if opened - fist < 0.2:  # too close together to tell apart reliably
+            failed.append(side)
+            continue
+        hands[side].calibration = {"fist": round(fist, 3), "open": round(opened, 3)}
+        done.append(side)
+    if done:
+        try:
+            save_calibration(hands)
+        except OSError as e:
+            print(f"Couldn't save the calibration: {e}")
+    if failed:
+        return f"Calibration failed ({' + '.join(failed)}): too similar, c to retry"
+    if done:
+        return f"Calibrated {' + '.join(done)} hand"
+    return "Calibration failed: no hands seen, c to retry"
+
+
 # --- On-screen panel ---------------------------------------------------------------
 # Plain-language name of each gesture, shown in the panel
 CTRL_LABELS = {
@@ -285,11 +365,12 @@ PANEL_W = 500  # panel width in pixels
 ROW_H = 22     # height of one text row in pixels
 
 
-def draw_hud(frame, hands, solo, frozen, solo_left=0):
+def draw_hud(frame, hands, solo, frozen, solo_left=0, message=None):
     """Draw the top-right panel: status line, then each active gesture per hand
     with its CC number, learn key, level bar and current value.
 
     solo is the soloed (side, gesture) or None; solo_left is seconds until it ends.
+    message, if given, replaces the status line (used for calibration).
     """
     w = frame.shape[1]
     rows = sum(1 + len(CCS[side]) for side in ("Left", "Right"))  # hand title + one row per gesture
@@ -304,8 +385,10 @@ def draw_hud(frame, hands, solo, frozen, solo_left=0):
     tx = x0 + 12
     y = y0 + 24
 
-    # Status line: green when live, yellow when frozen or soloed
-    if frozen:
+    # Status line: green when live, yellow when frozen, soloed or showing a message
+    if message:
+        status, status_color = message, YELLOW
+    elif frozen:
         status, status_color = "MIDI FROZEN (space to resume)", YELLOW
     elif solo:
         side, ctrl = solo
@@ -338,41 +421,34 @@ def draw_hud(frame, hands, solo, frozen, solo_left=0):
             cv2.putText(frame, value_text, (bx + bw + 8, y), FONT, 0.45, WHITE, 1, cv2.LINE_AA)
             y += ROW_H
 
-    cv2.putText(frame, "space freeze   0 un-solo   q quit", (tx, y + 4),
+    cv2.putText(frame, "c calibrate fist   space freeze   0 un-solo   q quit", (tx, y + 4),
                 FONT, 0.42, GREY, 1, cv2.LINE_AA)
 
 
-# --- Latency panel ----------------------------------------------------------------
-# Each stage of the frame loop, timed with time.perf_counter() (see main()).
-# Key -> what the panel calls it.
-STAGES = [
-    ("camera",  "Wait for camera frame"),
-    ("detect",  "Hand detection (MediaPipe)"),
-    ("gesture", "Gesture maths + skeleton"),
-    ("midi",    "Send MIDI"),
-    ("draw",    "Draw + show window"),
-]
-LATENCY_SMOOTHING = 0.9  # average over recent frames so the numbers are readable
-LAT_PANEL_W = 430
+def draw_prompt(frame, text):
+    """Draw a large instruction across the middle of the frame (used during calibration)."""
+    h, w = frame.shape[:2]
+    thick = 2
+    (tw, _), _ = cv2.getTextSize(text, FONT, 1.0, thick)
+    scale = min(1.0, (w - 60) / tw)  # shrink long text so it fits the window
+    (tw, th), _ = cv2.getTextSize(text, FONT, scale, thick)
+    x, y = (w - tw) // 2, h // 2
+    cv2.rectangle(frame, (x - 16, y - th - 16), (x + tw + 16, y + 16), (0, 0, 0), -1)
+    cv2.putText(frame, text, (x, y), FONT, scale, YELLOW, thick, cv2.LINE_AA)
 
 
-def update_latency(lat, t0, t1, t2, t3, t4, t5):
-    """Fold this frame's stage times (ms) into the running averages in lat.
-
-    Returns this frame's raw stage times (ms), for the CSV log.
-    """
-    now = {
-        "camera":     (t1 - t0) * 1000,
-        "detect":     (t2 - t1) * 1000,
-        "gesture":    (t3 - t2) * 1000,
-        "midi":       (t4 - t3) * 1000,
-        "draw":       (t5 - t4) * 1000,
+# --- Latency timing ----------------------------------------------------------------
+def stage_times(t0, t1, t2, t3, t4, t5):
+    """This frame's time per stage in ms, from the time.perf_counter() marks in main()."""
+    return {
+        "camera":     (t1 - t0) * 1000,  # waiting for the camera frame
+        "detect":     (t2 - t1) * 1000,  # MediaPipe hand detection
+        "gesture":    (t3 - t2) * 1000,  # gesture maths + skeleton drawing
+        "midi":       (t4 - t3) * 1000,  # sending MIDI
+        "draw":       (t5 - t4) * 1000,  # drawing the panel + showing the window
         "processing": (t4 - t1) * 1000,  # frame received -> MIDI sent
         "loop":       (t5 - t0) * 1000,  # whole frame, start to end
     }
-    for k, v in now.items():
-        lat[k] = v if k not in lat else LATENCY_SMOOTHING * lat[k] + (1 - LATENCY_SMOOTHING) * v
-    return now
 
 
 # --- Latency log -------------------------------------------------------------------
@@ -476,39 +552,6 @@ def save_latency_log(rows, run_name):
           f"(frame→MIDI median {summary['processing_median_ms']} ms, {summary['fps']} fps)")
 
 
-def draw_latency(frame, lat):
-    """Bottom-right panel: average time per stage, frame-to-MIDI time and frame rate."""
-    if not lat:
-        return
-    h, w = frame.shape[:2]
-    panel_h = 24 + ROW_H * (len(STAGES) + 4) + 4
-    x0 = max(0, w - LAT_PANEL_W - 10)
-    y0 = max(0, h - panel_h - 10)
-
-    roi = frame[y0:y0 + panel_h, x0:x0 + LAT_PANEL_W]
-    roi[:] = (roi * 0.3).astype(roi.dtype)
-
-    tx = x0 + 12
-    vx = x0 + LAT_PANEL_W - 85  # x where the numbers start
-    y = y0 + 24
-    cv2.putText(frame, "LATENCY (avg of recent frames)", (tx, y), FONT, 0.5, WHITE, 1, cv2.LINE_AA)
-    y += ROW_H
-
-    for key, label in STAGES:
-        cv2.putText(frame, label, (tx + 8, y), FONT, 0.45, GREY, 1, cv2.LINE_AA)
-        cv2.putText(frame, f"{lat[key]:5.1f} ms", (vx, y), FONT, 0.45, WHITE, 1, cv2.LINE_AA)
-        y += ROW_H
-
-    y += 4
-    cv2.putText(frame, "Frame in -> MIDI out (your code)", (tx, y), FONT, 0.5, YELLOW, 1, cv2.LINE_AA)
-    cv2.putText(frame, f"{lat['processing']:5.1f} ms", (vx, y), FONT, 0.5, YELLOW, 1, cv2.LINE_AA)
-    y += ROW_H
-    fps = 1000 / lat["loop"] if lat["loop"] > 0 else 0
-    cv2.putText(frame, "Frame rate", (tx, y), FONT, 0.5, WHITE, 1, cv2.LINE_AA)
-    cv2.putText(frame, f"{fps:5.1f} fps", (vx, y), FONT, 0.5, WHITE, 1, cv2.LINE_AA)
-    y += ROW_H
-    cv2.putText(frame, "Camera's own delay is not included", (tx, y), FONT, 0.4, GREY, 1, cv2.LINE_AA)
-
 
 def main():
     # Connect to MIDI first, so a missing IAC Driver stops us before the camera turns on
@@ -529,14 +572,17 @@ def main():
     if not cap.isOpened():
         raise SystemExit("Couldn't open the webcam. Check camera permissions.")
 
-    hands = {"Left": HandState(), "Right": HandState()}
+    calibration = load_calibration()  # your saved fist calibration, or defaults
+    hands = {side: HandState(calibration[side]) for side in ("Left", "Right")}
+    calib = None        # while calibrating: {"step": index into CALIBRATION_STEPS, "until": end time, "samples": ...}
+    notice = None       # short message shown in the panel after calibrating
+    notice_until = 0.0  # time when that message disappears
     last_sent = {}      # CC number -> last value sent, so only changes are sent
     solo = None         # soloed (side, gesture), or None when everything sends
     solo_until = 0.0    # time when the solo switches itself off
     frozen = False      # True = send no MIDI at all
     start = time.time()
     last_ts = -1        # last timestamp given to MediaPipe (ms)
-    lat = {}            # running average time per stage (ms), for the latency panel
     log_rows = []       # every frame's stage times, saved to CSV when the program closes
     run_name = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     run_start = time.perf_counter()
@@ -590,11 +636,31 @@ def main():
             if solo and time.time() >= solo_until:
                 solo = None
 
+            # Calibration (key c): a get-ready countdown, then record each visible
+            # hand's openness with hands open, then as fists. The first part of the
+            # open and fist steps isn't recorded, so you have time to change pose.
+            if calib:
+                now = time.time()
+                step = CALIBRATION_STEPS[calib["step"]][0]
+                if step != "ready" and now >= calib["until"] - CALIBRATION_SECONDS + CALIBRATION_SETTLE:
+                    for side in seen:
+                        calib["samples"][side][step].append(hands[side].openness)
+                if now >= calib["until"]:
+                    if calib["step"] < len(CALIBRATION_STEPS) - 1:  # go to the next step
+                        calib["step"] += 1
+                        calib["until"] = now + CALIBRATION_SECONDS
+                    else:
+                        notice = finish_calibration(hands, calib["samples"])
+                        notice_until = now + 4
+                        print(notice)
+                        calib = None
+
             t3 = time.perf_counter()  # gestures measured
 
             # 5. Send MIDI: while soloed, send only the soloed gesture, and only
-            #    send values that changed
-            if not frozen:
+            #    send values that changed. Nothing is sent while calibrating, so
+            #    opening and closing your hands doesn't flip your effects.
+            if not frozen and not calib:
                 for side, state in hands.items():
                     for ctrl, value in state.midi_values().items():
                         if solo and solo != (side, ctrl):
@@ -607,16 +673,21 @@ def main():
 
             t4 = time.perf_counter()  # MIDI sent
 
-            # 6. Draw the panels and show the window. The latency panel shows
-            #    averages up to the previous frame, since this one isn't finished yet.
-            draw_hud(frame, hands, solo, frozen, max(0.0, solo_until - time.time()))
-            draw_latency(frame, lat)
+            # 6. Draw the panel (plus the calibration prompt) and show the window
+            message = None
+            if calib:
+                secs = math.ceil(max(0.0, calib["until"] - time.time()))
+                draw_prompt(frame, f"{CALIBRATION_STEPS[calib['step']][1]}  {secs}")
+                message = "CALIBRATING fist (MIDI paused)"
+            elif time.time() < notice_until:
+                message = notice
+            draw_hud(frame, hands, solo, frozen, max(0.0, solo_until - time.time()), message)
             cv2.imshow("Hand MIDI", frame)
 
             # 7. Keyboard. waitKey also gives OpenCV time to redraw the window.
             key = cv2.waitKey(1) & 0xFF
             t5 = time.perf_counter()  # end of this frame
-            times = update_latency(lat, t0, t1, t2, t3, t4, t5)
+            times = stage_times(t0, t1, t2, t3, t4, t5)
             log_rows.append({"frame": len(log_rows), "time_s": t5 - run_start,
                              "hands": len(seen), **times})
 
@@ -626,6 +697,14 @@ def main():
                 frozen = not frozen
             elif key == ord("0"):
                 solo = None
+            elif key == ord("c") and not calib:
+                calib = {"step": 0, "until": time.time() + CALIBRATION_SECONDS,
+                         "samples": {side: {"open": [], "fist": []} for side in hands}}
+                # Show the prompt on the frame already on screen, right now, instead of
+                # waiting ~70 ms for the next camera frame and hand detection
+                draw_prompt(frame, f"{CALIBRATION_STEPS[0][1]}  {CALIBRATION_SECONDS}")
+                cv2.imshow("Hand MIDI", frame)
+                cv2.waitKey(1)
             elif key in LEARN_KEYS:
                 solo = LEARN_KEYS[key]
                 solo_until = time.time() + SOLO_SECONDS

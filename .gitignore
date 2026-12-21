@@ -13,5 +13,8 @@ venv/
 # Not part of this project
 air_draw.py
 
+# Personal fist calibration (made with the c key)
+calibration.json
+
 # Local latency logs (curated results go in BENCHMARKS.md)
 latency_logs/
