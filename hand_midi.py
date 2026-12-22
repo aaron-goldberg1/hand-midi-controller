@@ -16,7 +16,7 @@ Once closed, lifting one finger keeps it closed; most fingers must open.
 Note pads: click "+ ADD PAD" in the window for a red box on screen. Poking it
 with either index fingertip plays a note (velocity 100); pulling
 out ends it. Drag a pad to move it, drag its corner to resize it, right-click
-to delete it. Adding a pad first opens a note picker (C0 to C4; C1 is the
+to delete it. Adding a pad first opens a note picker (C0 to B4; C1 is the
 first pad of an Ableton Drum Rack). Pads are saved to pads.json.
 
 In the window the left hand is drawn in slate blue and the right hand in orange.
@@ -132,7 +132,7 @@ CALIBRATION_SETTLE = 1.0 # seconds at the start of the open and fist steps to ch
 # Note pads: boxes on screen that play a note when an index fingertip goes in.
 PADS_FILE = Path("pads.json")  # your pad layout, saved after every edit (not in git)
 NOTE_PICKER_LOW = 24     # lowest note offered when adding a pad: 24 = C0 (36 = C1, the first Drum Rack pad)
-NOTE_PICKER_HIGH = 72    # highest: 72 = C4
+NOTE_PICKER_HIGH = 83    # highest: 83 = B4
 PAD_SIZE = 0.15          # side of a new pad, as a fraction of the frame height
 PAD_MIN_SIZE = 0.05      # smallest a pad can be resized to, same units
 PAD_EDGE = 0.08          # to hit, the fingertip must be this far inside the pad; to release, this

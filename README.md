@@ -41,7 +41,7 @@ The window shows the keys in the top left and MIDI status with live gesture leve
 
 ## Note pads
 
-Click **+ ADD PAD** in the window and pick the pad's note from C0 to C4. C1 is the first pad of a Drum Rack; notes already used by a pad are marked, and Esc cancels. A red pad then appears on screen: poke it with either index fingertip to play the note, and pull out to end it. Pads can launch clips too, if you map the notes to clips with Cmd+M.
+Click **+ ADD PAD** in the window and pick the pad's note from C0 to B4. C1 is the first pad of a Drum Rack; notes already used by a pad are marked, and Esc cancels. A red pad then appears on screen: poke it with either index fingertip to play the note, and pull out to end it. Pads can launch clips too, if you map the notes to clips with Cmd+M.
 
 - **Mouse:** drag a pad to move it, drag its bottom-right corner to resize it, and right-click it to delete it. The layout is saved to `pads.json`.
 - **No double hits:** the fingertip has to go clearly inside to hit a pad and clearly outside to release it, so jitter at the edge can't retrigger it.
