@@ -443,49 +443,125 @@ KEY_HELP = [
     ("q", "quit"),
 ]
 
-FONT = cv2.FONT_HERSHEY_SIMPLEX
+FONT_NAMES = ["menlo", "dejavusansmono", "consolas"]  # the first one installed is used
 PANEL_OPACITY = 0.78  # how much navy covers the video behind a panel (0-1)
-GESTURE_PANEL_W = 340  # widths in pixels
+GESTURE_PANEL_W = 350  # widths in pixels
 KEYS_PANEL_W = 320
 ROW_H = 22             # height of one text row in pixels
 KEYS_PANEL_H = 45 + ROW_H * (len(KEY_HELP) - 1) + 12
 ADD_BUTTON = (10, 10 + KEYS_PANEL_H + 8, 150, 10 + KEYS_PANEL_H + 40)  # x0, y0, x1, y1 of "+ ADD PAD"
 
 
-def put_fitted(frame, text, org, scale, color, max_w):
-    """putText, shrunk if needed so the text is no wider than max_w pixels."""
-    tw = cv2.getTextSize(text, FONT, scale, 1)[0][0]
+# --- Sharp drawing -----------------------------------------------------------------
+# The window is usually smaller than the camera frame (it's shrunk to fit the
+# screen). Drawing the panels on the full frame and then shrinking the whole
+# picture smeared thin text and lines, so instead the camera image is resized to
+# the window first and everything is drawn over it at the window's own pixels.
+#
+# Layout numbers stay in frame pixels, the same units the mouse and pads use.
+# Every drawing function takes s, window pixels per frame pixel, to convert them.
+#
+# Text is drawn with a real font through pygame (FreeType), not OpenCV's
+# putText, whose Hershey fonts are made of straight strokes and look rough at
+# small sizes.
+_fonts = {}       # (pixel size, bold) -> pygame Font
+_text_masks = {}  # (text, pixel size, bold) -> the rendered text's coverage, 0-1
+
+
+def sc(v, s):
+    """A frame-pixel length or position in window pixels."""
+    return round(v * s)
+
+
+def frame_size(frame, s):
+    """Width and height of a window-sized picture in frame pixels."""
+    h, w = frame.shape[:2]
+    return round(w / s), round(h / s)
+
+
+def get_font(px, bold=False):
+    """The UI font at px pixels, loaded once per size."""
+    key = (px, bold)
+    if key not in _fonts:
+        pygame.font.init()
+        path = next((p for p in map(pygame.font.match_font, FONT_NAMES) if p), None)
+        font = pygame.font.Font(path, px)  # path None = pygame's built-in font
+        font.set_bold(bold)
+        _fonts[key] = font
+    return _fonts[key]
+
+
+def text_width(text, size, s, bold=False):
+    """How wide text is at font size size, in frame pixels."""
+    return get_font(max(1, sc(size, s)), bold).size(text)[0] / s
+
+
+def put_text(frame, text, x, y, size, color, s, bold=False):
+    """Draw text with the left end of its baseline at (x, y), like cv2.putText.
+    size is the font size in frame pixels. Each text is rendered once, then its
+    shape is reused and only blended in, so redrawing every frame stays cheap."""
+    px = max(1, sc(size, s))
+    font = get_font(px, bold)
+    key = (text, px, bold)
+    mask = _text_masks.get(key)
+    if mask is None:
+        if len(_text_masks) > 500:  # e.g. a countdown makes new texts; don't grow forever
+            _text_masks.clear()
+        rendered = font.render(text, True, (255, 255, 255))  # smooth edges, see-through background
+        mask = (pygame.surfarray.array_alpha(rendered).T[..., None] / 255).astype(np.float32)
+        _text_masks[key] = mask
+    h, w = frame.shape[:2]
+    tx, ty = sc(x, s), sc(y, s) - font.get_ascent()  # top-left of the text
+    x0, y0 = max(0, tx), max(0, ty)
+    x1, y1 = min(w, tx + mask.shape[1]), min(h, ty + mask.shape[0])
+    if x1 <= x0 or y1 <= y0:
+        return
+    a = mask[y0 - ty:y1 - ty, x0 - tx:x1 - tx]
+    roi = frame[y0:y1, x0:x1]
+    roi[:] = (roi * (1 - a) + np.array(color, np.float32) * a).astype(roi.dtype)
+
+
+def put_fitted(frame, text, x, y, size, color, max_w, s):
+    """put_text, shrunk if needed so the text is no wider than max_w pixels."""
+    tw = text_width(text, size, s)
     if tw > max_w:
-        scale *= max_w / tw
-    cv2.putText(frame, text, org, FONT, scale, color, 1, cv2.LINE_AA)
+        size *= max_w / tw
+    put_text(frame, text, x, y, size, color, s)
 
 
-def draw_panel(frame, x0, y0, pw, ph, title=None, opacity=PANEL_OPACITY):
+def draw_rect(frame, x0, y0, x1, y1, color, s, fill=False):
+    """Rectangle with corners in frame pixels: a 1-pixel outline, or filled."""
+    cv2.rectangle(frame, (sc(x0, s), sc(y0, s)), (sc(x1, s), sc(y1, s)), color, -1 if fill else 1)
+
+
+def draw_panel(frame, x0, y0, pw, ph, s, title=None, opacity=PANEL_OPACITY):
     """Dark see-through box with a thin outline and an optional small title
     with a divider line under it. opacity 1 makes it solid."""
     h, w = frame.shape[:2]
-    x0, y0 = max(0, x0), max(0, y0)
-    x1, y1 = min(w, x0 + pw), min(h, y0 + ph)
-    roi = frame[y0:y1, x0:x1]
+    X0, Y0 = max(0, sc(x0, s)), max(0, sc(y0, s))  # capitals: window pixels
+    X1, Y1 = min(w, sc(x0 + pw, s)), min(h, sc(y0 + ph, s))
+    roi = frame[Y0:Y1, X0:X1]
     # Tint the video behind the panel navy, so text reads on any background
     roi[:] = (roi * (1 - opacity) + np.array(NAVY) * opacity).astype(roi.dtype)
-    cv2.rectangle(frame, (x0, y0), (x1 - 1, y1 - 1), NAVY_LINE, 1)
+    cv2.rectangle(frame, (X0, Y0), (X1 - 1, Y1 - 1), NAVY_LINE, 1)
     if title:
-        cv2.putText(frame, title, (x0 + 12, y0 + 18), FONT, 0.4, ORANGE, 1, cv2.LINE_AA)
-        cv2.line(frame, (x0 + 12, y0 + 25), (x1 - 12, y0 + 25), NAVY_LINE, 1)
+        put_text(frame, title, x0 + 12, y0 + 18, 12, ORANGE, s)
+        cv2.line(frame, (X0 + sc(12, s), sc(y0 + 25, s)), (X1 - sc(12, s), sc(y0 + 25, s)), NAVY_LINE, 1)
 
 
-def draw_bar(frame, x, y, value, color, segments=10):
-    """Segmented level bar for a MIDI value 0-127, bottom edge at y. Returns its width."""
-    seg_w, gap, seg_h = 5, 2, 10
+def draw_bar(frame, x, y, value, color, s, segments=10):
+    """Segmented level bar for a MIDI value 0-127, bottom edge at y. Returns its
+    width in frame pixels. Segment sizes are rounded once, so they all match."""
+    seg_w, gap, seg_h = max(1, sc(5, s)), max(1, sc(2, s)), sc(10, s)
     lit = round(value / 127 * segments)
+    X, Y = sc(x, s), sc(y, s)
     for i in range(segments):
-        sx = x + i * (seg_w + gap)
-        cv2.rectangle(frame, (sx, y - seg_h), (sx + seg_w - 1, y), color if i < lit else NAVY_UNLIT, -1)
-    return segments * (seg_w + gap) - gap
+        sx = X + i * (seg_w + gap)
+        cv2.rectangle(frame, (sx, Y - seg_h), (sx + seg_w - 1, Y), color if i < lit else NAVY_UNLIT, -1)
+    return (segments * (seg_w + gap) - gap) / s
 
 
-def draw_hud(frame, values, solo, frozen, solo_left=0, message=None):
+def draw_hud(frame, values, solo, frozen, s, solo_left=0, message=None):
     """Top-right panel: a status line, then one row per hand with segmented
     bars for pinch and twist and a fist indicator.
 
@@ -493,9 +569,9 @@ def draw_hud(frame, values, solo, frozen, solo_left=0, message=None):
     solo is the soloed (side, gesture) or None; solo_left is seconds until it ends.
     message, if given, replaces the status line (used for calibration).
     """
-    w = frame.shape[1]
+    w = frame_size(frame, s)[0]
     x0, y0 = w - GESTURE_PANEL_W - 10, 10
-    draw_panel(frame, x0, y0, GESTURE_PANEL_W, 45 + ROW_H * 2 + 12, "HAND MIDI // GESTURES")
+    draw_panel(frame, x0, y0, GESTURE_PANEL_W, 45 + ROW_H * 2 + 12, s, "HAND MIDI // GESTURES")
     tx = x0 + 12
     y = y0 + 45
 
@@ -509,8 +585,8 @@ def draw_hud(frame, values, solo, frozen, solo_left=0, message=None):
         status, color = f"MAPPING {side.upper()} {ctrl.upper()}  CC{CCS[side][ctrl]}  {solo_left:.0f}s", ORANGE
     else:
         status, color = "MIDI LIVE", GREEN
-    cv2.circle(frame, (tx + 4, y - 4), 4, color, -1, cv2.LINE_AA)
-    put_fitted(frame, status, (tx + 14, y), 0.45, color, GESTURE_PANEL_W - 38)
+    cv2.circle(frame, (sc(tx + 4, s), sc(y - 4, s)), max(2, sc(4, s)), color, -1, cv2.LINE_AA)
+    put_fitted(frame, status, tx + 14, y, 13, color, GESTURE_PANEL_W - 38, s)
 
     # One row per hand: bars for pinch and twist, then a box that lights up for a fist.
     # The gesture being mapped is labelled in orange.
@@ -518,44 +594,42 @@ def draw_hud(frame, values, solo, frozen, solo_left=0, message=None):
         y += ROW_H
         hand_color = HAND_COLORS[side]
         vals = values[side]
-        cv2.putText(frame, side[0], (tx, y), FONT, 0.5, hand_color, 2, cv2.LINE_AA)
+        put_text(frame, side[0], tx, y, 15, hand_color, s, bold=True)
         x = tx + 22
         for ctrl in ("pinch", "twist"):
             label_color = ORANGE if solo == (side, ctrl) else TEXT_DIM
-            cv2.putText(frame, ctrl.upper(), (x, y), FONT, 0.36, label_color, 1, cv2.LINE_AA)
-            x += 44
-            x += draw_bar(frame, x, y, vals[ctrl], hand_color) + 14
+            put_text(frame, ctrl.upper(), x, y, 11, label_color, s)
+            x += 40
+            x += draw_bar(frame, x, y, vals[ctrl], hand_color, s) + 12
         closed = vals["fist"] == 0
-        cv2.rectangle(frame, (x, y - 10), (x + 10, y), hand_color if closed else NAVY_LINE,
-                      -1 if closed else 1)
+        draw_rect(frame, x, y - 10, x + 10, y, hand_color if closed else NAVY_LINE, s, fill=closed)
         fist_color = ORANGE if solo == (side, "fist") else (TEXT if closed else TEXT_DIM)
-        cv2.putText(frame, "FIST", (x + 16, y), FONT, 0.36, fist_color, 1, cv2.LINE_AA)
+        put_text(frame, "FIST", x + 16, y, 11, fist_color, s)
 
 
-def draw_keys(frame):
+def draw_keys(frame, s):
     """Top-left panel: each key drawn as a small keycap, with what it does."""
     x0, y0 = 10, 10
-    draw_panel(frame, x0, y0, KEYS_PANEL_W, KEYS_PANEL_H, "CONTROLS")
+    draw_panel(frame, x0, y0, KEYS_PANEL_W, KEYS_PANEL_H, s, "CONTROLS")
     tx = x0 + 12
     y = y0 + 45
     for key, action in KEY_HELP:
-        kw = cv2.getTextSize(key, FONT, 0.4, 1)[0][0]
-        cv2.rectangle(frame, (tx, y - 13), (tx + kw + 10, y + 4), NAVY_LINE, 1)
-        cv2.putText(frame, key, (tx + 5, y), FONT, 0.4, ORANGE, 1, cv2.LINE_AA)
-        cv2.putText(frame, action, (tx + 66, y), FONT, 0.42, TEXT_DIM, 1, cv2.LINE_AA)
+        kw = text_width(key, 11, s)
+        draw_rect(frame, tx, y - 13, tx + kw + 10, y + 4, NAVY_LINE, s)
+        put_text(frame, key, tx + 5, y, 11, ORANGE, s)
+        put_text(frame, action, tx + 66, y, 12, TEXT_DIM, s)
         y += ROW_H
 
 
-def draw_prompt(frame, text):
+def draw_prompt(frame, text, s):
     """Draw a large instruction across the middle of the frame (used during calibration)."""
-    h, w = frame.shape[:2]
-    thick = 2
-    (tw, _), _ = cv2.getTextSize(text, FONT, 1.0, thick)
-    scale = min(1.0, (w - 60) / tw)  # shrink long text so it fits the window
-    (tw, th), _ = cv2.getTextSize(text, FONT, scale, thick)
-    x, y = (w - tw) // 2, h // 2
-    draw_panel(frame, x - 24, y - th - 22, tw + 48, th + 44)
-    cv2.putText(frame, text, (x, y), FONT, scale, ORANGE, thick, cv2.LINE_AA)
+    w, h = frame_size(frame, s)
+    size = 30
+    size = min(size, size * (w - 60) / text_width(text, size, s, bold=True))  # shrink to fit
+    tw, th = text_width(text, size, s, bold=True), size * 0.73  # th: capital letter height
+    x, y = (w - tw) / 2, h / 2
+    draw_panel(frame, x - 24, y - th - 22, tw + 48, th + 44, s)
+    put_text(frame, text, x, y, size, ORANGE, s, bold=True)
 
 
 # --- Hand sketch -------------------------------------------------------------------
@@ -609,7 +683,7 @@ def sketch_stroke(frame, p, q, wobble, size, color, thick):
 
 
 def dashed_line(frame, p, q, color, dash=8, gap=6):
-    """Straight dashed line from p to q."""
+    """Straight dashed line from p to q (all in window pixels)."""
     length = math.hypot(q[0] - p[0], q[1] - p[1])
     d = 0.0
     while d < length:
@@ -621,17 +695,19 @@ def dashed_line(frame, p, q, color, dash=8, gap=6):
         d += dash + gap
 
 
-def draw_sketch_hand(frame, pts, color, fist_closed):
-    """Draw one hand as a sketch. pts are the 21 landmarks in pixels (floats)."""
+def draw_sketch_hand(frame, pts, color, fist_closed, s):
+    """Draw one hand as a sketch. pts are the 21 landmarks in frame pixels (floats)."""
+    pts = [(x * s, y * s) for x, y in pts]  # to window pixels
     size = math.hypot(pts[9][0] - pts[0][0], pts[9][1] - pts[0][1]) or 1.0  # hand size
     variant = int(time.time() / SKETCH_BOIL_SECONDS) % SKETCH_VARIANTS if SKETCH_BOIL_SECONDS else 0
     soft = lighten(color, 0.45)  # paler colour for the second, lighter stroke
+    firm = max(1, sc(2, s))      # thickness of the firm strokes
 
     # Bones: a firm stroke, then a lighter one over it
     for bone, (a, b) in enumerate(HAND_CONNECTIONS):
-        for s, wobble in enumerate(SKETCH_WOBBLES[variant][bone]):
+        for i, wobble in enumerate(SKETCH_WOBBLES[variant][bone]):
             sketch_stroke(frame, pts[a], pts[b], wobble, size,
-                          color if s == 0 else soft, 2 if s == 0 else 1)
+                          color if i == 0 else soft, firm if i == 0 else 1)
 
     # Joints: small rings, a little bigger at the fingertips
     for i, (x, y) in enumerate(pts):
@@ -639,15 +715,15 @@ def draw_sketch_hand(frame, pts, color, fist_closed):
         cv2.circle(frame, (int(x), int(y)), r, soft, 1, cv2.LINE_AA)
 
     # Pinch: a dashed line across the thumb-index gap
-    dashed_line(frame, pts[4], pts[8], color)
+    dashed_line(frame, pts[4], pts[8], color, dash=8 * s, gap=6 * s)
 
     # Knuckle ring: drawn twice slightly apart like a quick doodle, filled for a fist
     cx, cy = int(pts[9][0]), int(pts[9][1])
     r = max(4, int(size * 0.07))
     if fist_closed:
         cv2.circle(frame, (cx, cy), r, color, -1, cv2.LINE_AA)
-    cv2.circle(frame, (cx, cy), r, color, 2, cv2.LINE_AA)
-    cv2.circle(frame, (cx + 2, cy - 1), r + 2, soft, 1, cv2.LINE_AA)
+    cv2.circle(frame, (cx, cy), r, color, firm, cv2.LINE_AA)
+    cv2.circle(frame, (cx + sc(2, s), cy - sc(1, s)), r + sc(2, s), soft, 1, cv2.LINE_AA)
 
 
 # --- Note pads ---------------------------------------------------------------------
@@ -881,13 +957,14 @@ class PadEditor:
                 save_pads(self.pads)
 
 
-def draw_pads(frame, pads):
+def draw_pads(frame, pads, s):
     """Each pad as a see-through red box with its note name and a resize corner.
-    While it's sounding it fills with the colour of the hand that hit it,
-    brighter for a harder hit."""
+    While it's sounding it fills with the colour of the hand that hit it."""
     h, w = frame.shape[:2]
+    fw, fh = frame_size(frame, s)
     for pad in pads:
-        x0, y0, x1, y1 = (int(v) for v in pad.rect(w, h))
+        px0, py0 = pad.rect(fw, fh)[:2]  # frame pixels, for the label
+        x0, y0, x1, y1 = (sc(v, s) for v in pad.rect(fw, fh))
         x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
         if x1 <= x0 or y1 <= y0:
             continue
@@ -897,13 +974,13 @@ def draw_pads(frame, pads):
             fill, opacity = RED, 0.15
         roi = frame[y0:y1, x0:x1]
         roi[:] = (roi * (1 - opacity) + np.array(fill) * opacity).astype(roi.dtype)
-        cv2.rectangle(frame, (x0, y0), (x1 - 1, y1 - 1), RED, 2, cv2.LINE_AA)
+        cv2.rectangle(frame, (x0, y0), (x1 - 1, y1 - 1), RED, max(1, sc(2, s)), cv2.LINE_AA)
 
-        cv2.putText(frame, note_name(pad.note), (x0 + 8, y0 + 20), FONT, 0.5, TEXT, 1, cv2.LINE_AA)
+        put_text(frame, note_name(pad.note), px0 + 8, py0 + 20, 15, TEXT, s)
 
         # Resize corner: a small filled triangle
-        corner = np.array([(x1 - 1, y1 - 1 - HANDLE_PX), (x1 - 1, y1 - 1),
-                           (x1 - 1 - HANDLE_PX, y1 - 1)], np.int32)
+        hp = sc(HANDLE_PX, s)
+        corner = np.array([(x1 - 1, y1 - 1 - hp), (x1 - 1, y1 - 1), (x1 - 1 - hp, y1 - 1)], np.int32)
         cv2.fillConvexPoly(frame, corner, RED, cv2.LINE_AA)
 
 
@@ -929,37 +1006,37 @@ def note_picker_layout(w, h):
     return (x0, y0, x0 + pw, y0 + ph), cells
 
 
-def draw_note_picker(frame, used, mouse):
+def draw_note_picker(frame, used, mouse, s):
     """The note picker: a panel of note cells. Sharps are darker, like black keys;
     notes already on a pad get a small red dot; the cell under the mouse is lit."""
-    h, w = frame.shape[:2]
-    (x0, y0, x1, y1), cells = note_picker_layout(w, h)
-    draw_panel(frame, x0, y0, x1 - x0, y1 - y0, "PICK A NOTE FOR THE NEW PAD   //   ESC TO CANCEL",
+    (x0, y0, x1, y1), cells = note_picker_layout(*frame_size(frame, s))
+    draw_panel(frame, x0, y0, x1 - x0, y1 - y0, s, "PICK A NOTE FOR THE NEW PAD   //   ESC TO CANCEL",
                opacity=1.0)  # solid, so pads behind it don't show through
     mx, my = mouse
     for note, (cx0, cy0, cx1, cy1) in cells:
         sharp = "#" in NOTE_NAMES[note % 12]
         if note % 12 == 0:  # octave number at the start of each row
-            cv2.putText(frame, str(note // 12 - 2), (x0 + 16, cy0 + 24), FONT, 0.5, TEXT_DIM, 1, cv2.LINE_AA)
+            put_text(frame, str(note // 12 - 2), x0 + 16, cy0 + 23, 14, TEXT_DIM, s)
         hover = cx0 <= mx <= cx1 and cy0 <= my <= cy1
         if hover:
-            cv2.rectangle(frame, (cx0, cy0), (cx1, cy1), RED, -1)
+            draw_rect(frame, cx0, cy0, cx1, cy1, RED, s, fill=True)
         elif sharp:
-            cv2.rectangle(frame, (cx0, cy0), (cx1, cy1), NAVY_UNLIT, -1)
-        cv2.rectangle(frame, (cx0, cy0), (cx1, cy1), RED if hover else NAVY_LINE, 1)
+            draw_rect(frame, cx0, cy0, cx1, cy1, NAVY_UNLIT, s, fill=True)
+        draw_rect(frame, cx0, cy0, cx1, cy1, RED if hover else NAVY_LINE, s)
         label = note_name(note)
-        tw = cv2.getTextSize(label, FONT, 0.45, 1)[0][0]
+        tw = text_width(label, 13, s)
         color = TEXT if hover or not sharp else TEXT_DIM
-        cv2.putText(frame, label, (cx0 + (PICKER_CELL_W - tw) // 2, cy0 + 23), FONT, 0.45, color, 1, cv2.LINE_AA)
+        put_text(frame, label, cx0 + (PICKER_CELL_W - tw) / 2, cy0 + 23, 13, color, s)
         if note in used:
-            cv2.circle(frame, (cx1 - 7, cy0 + 7), 3, TEXT if hover else RED, -1, cv2.LINE_AA)
+            cv2.circle(frame, (sc(cx1 - 7, s), sc(cy0 + 7, s)), max(2, sc(3, s)),
+                       TEXT if hover else RED, -1, cv2.LINE_AA)
 
 
-def draw_add_button(frame):
+def draw_add_button(frame, s):
     """The "+ ADD PAD" button under the keys panel."""
     x0, y0, x1, y1 = ADD_BUTTON
-    draw_panel(frame, x0, y0, x1 - x0, y1 - y0)
-    cv2.putText(frame, "+ ADD PAD", (x0 + 14, y0 + 21), FONT, 0.5, RED, 1, cv2.LINE_AA)
+    draw_panel(frame, x0, y0, x1 - x0, y1 - y0, s)
+    put_text(frame, "+ ADD PAD", x0 + 14, y0 + 21, 14, RED, s)
 
 
 # --- Latency timing ----------------------------------------------------------------
@@ -1218,24 +1295,30 @@ def run_pipeline(cap, landmarker, port, hands, pads, editor, sh, log_rows):
         sh.stop.set()  # if this thread stops (camera lost, an error), the window closes too
 
 
-def draw_window(view, pads, picker, solo, frozen, solo_left, calib, message):
-    """Draw one picture for the window: the pads, the sketch hands over them,
-    then the panels, any calibration prompt and the note picker if it's open
-    (picker = (notes already used, mouse position), or None). Draws on a copy
-    of the frame, so the same frame can be redrawn while a pad is dragged."""
-    frame = view["frame"].copy()
-    draw_pads(frame, pads)
+def draw_window(view, size, pads, picker, solo, frozen, solo_left, calib, message):
+    """Draw one picture for the window, size = (width, height) in window pixels:
+    the camera image resized to fit, the pads, the sketch hands over them, then
+    the panels, any calibration prompt and the note picker if it's open
+    (picker = (notes already used, mouse position), or None). The camera frame
+    itself isn't changed, so it can be redrawn while a pad is dragged."""
+    camera = view["frame"]
+    s = size[0] / camera.shape[1]  # window pixels per frame pixel
+    if s == 1.0:
+        frame = camera.copy()
+    else:  # INTER_AREA shrinks cleanly; INTER_LINEAR for a window bigger than the camera
+        frame = cv2.resize(camera, size, interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_LINEAR)
+    draw_pads(frame, pads, s)
     for side, pts in view["hand_pts"].items():
-        draw_sketch_hand(frame, pts, HAND_COLORS[side], view["values"][side]["fist"] == 0)
+        draw_sketch_hand(frame, pts, HAND_COLORS[side], view["values"][side]["fist"] == 0, s)
     if calib:
         step, until = calib
         secs = math.ceil(max(0.0, until - time.time()))
-        draw_prompt(frame, f"{CALIBRATION_STEPS[step][1]}  {secs}")
-    draw_keys(frame)
-    draw_add_button(frame)
-    draw_hud(frame, view["values"], solo, frozen, solo_left, message)
+        draw_prompt(frame, f"{CALIBRATION_STEPS[step][1]}  {secs}", s)
+    draw_keys(frame, s)
+    draw_add_button(frame, s)
+    draw_hud(frame, view["values"], solo, frozen, s, solo_left, message)
     if picker:
-        draw_note_picker(frame, *picker)
+        draw_note_picker(frame, *picker, s)
     return frame
 
 
@@ -1344,14 +1427,12 @@ def main():
                 time.sleep(0.002)  # nothing new: rest briefly instead of spinning
                 continue
 
-            frame = draw_window(view, pads_now, picker, *status)
             if screen is None:  # first frame: open a window that fits on the screen
-                fh, fw = frame.shape[:2]
+                fh, fw = view["frame"].shape[:2]
                 desk_w, desk_h = pygame.display.get_desktop_sizes()[0]
                 scale = min(1.0, desk_w * 0.95 / fw, (desk_h - 100) / fh)
                 screen = pygame.display.set_mode((round(fw * scale), round(fh * scale)))
-            if scale != 1.0:
-                frame = cv2.resize(frame, screen.get_size(), interpolation=cv2.INTER_AREA)
+            frame = draw_window(view, screen.get_size(), pads_now, picker, *status)
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)  # pygame wants RGB
             screen.blit(pygame.image.frombuffer(rgb.data, screen.get_size(), "RGB"), (0, 0))
             pygame.display.flip()
